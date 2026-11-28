@@ -965,8 +965,9 @@ browser.</p></li>
 resolved is listed <strong>greyed</strong>, saying why: its source is no
 longer permitted (FR-96a), or its file is not imported, naming the file.
 A record names the file, not a server identifier, so importing that file
-again restores it. Reset instance does <strong>not</strong> grey
-records: it deletes them with everything else (FR-50a).</p></li>
+again restores it; its Open reads "Import and open", importing that file
+and then opening the record. Reset instance does <strong>not</strong>
+grey records: it deletes them with everything else (FR-50a).</p></li>
 <li><p><strong>FR-96a (4.5)</strong> A user can only save data of
 interest from sources they can see. If a user's role later loses
 emissions, any of their records naming CO₂ sources is listed greyed as
