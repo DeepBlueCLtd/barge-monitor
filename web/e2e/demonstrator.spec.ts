@@ -615,6 +615,7 @@ for (const backend of BACKENDS) {
       await page.getByTestId('doi-save').click();
       await expect(page.getByTestId('doi-item').filter({ hasText: 'Last minute' })).toBeVisible();
       await expect(star).toHaveAttribute('data-saved', 'true');
+      await page.keyboard.press('Escape');
       // And the same span and more at 1-minute resolution.
       await page.getByTestId('preset-6h').click();
       await star.click();
