@@ -606,11 +606,10 @@ for (const backend of BACKENDS) {
       await expect(pop.getByTestId('window-resolution')).toHaveText('PT1S');
       await expect(pop.getByTestId('window-fields')).toContainText('Bow · Air temperature');
       // AT-47: only the resolutions the selected fields' datastreams hold are offered.
-      await expect(page.getByTestId('doi-resolution').locator('option')).toHaveText(['Readings (1 s)', '1-minute summaries', 'Hourly summaries']);
+      await expect(page.getByTestId('doi-resolution').locator('option')).toHaveText(['1 s', '1 min', '1 h']);
       expect(await page.getByTestId('doi-resolution').locator('option').evaluateAll((o) => o.map((x) => (x as HTMLOptionElement).value))).toEqual(['PT1S', 'PT1M', 'PT1H']);
       // Save a minute of readings.
       await page.getByTestId('doi-label').fill('Last minute');
-      await page.getByTestId('doi-note').fill('a gust');
       await page.getByTestId('doi-resolution').selectOption('PT1S');
       await page.getByTestId('doi-save').click();
       await expect(page.getByTestId('doi-item').filter({ hasText: 'Last minute' })).toBeVisible();

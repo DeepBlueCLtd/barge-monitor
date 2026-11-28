@@ -1224,7 +1224,7 @@ export class DisplayClientSession {
 
   /** FR-104, FR-94a: save the current window; a resolution no datastream holds is refused, naming those that do. */
   /** `win` is the window to keep, [from, to]; the current window when left out. */
-  async saveDoi(label: string, note: string, resolution: string, tags: string[] = [], win?: [number, number]): Promise<string | null> {
+  async saveDoi(label: string, resolution: string, tags: string[] = [], win?: [number, number]): Promise<string | null> {
     const s = this.clock.state.value;
     const w = win ?? this.window();
     const v = this.view.value;
@@ -1240,7 +1240,7 @@ export class DisplayClientSession {
     const entry = this.catalogue.value.find((x) => x.dataset === s.dataset);
     if (!entry) return 'The dataset is not in the catalogue.';
     const record: DoiRecord = {
-      version: 1, label: label.trim(), ...(note.trim() ? { note: note.trim() } : {}), ...(tags.length ? { tags } : {}),
+      version: 1, label: label.trim(), ...(tags.length ? { tags } : {}),
       dataset: { file: entry.file, size: entry.size, modified: entry.modified, sha256: entry.sha256 },
       start: iso(w[0]), end: iso(w[1]), resolution: res, aggregation: 'as-stored', sources: this.currentSources(res),
       created: { at: new Date().toISOString().replace(/\.\d+Z$/, 'Z'), by: this.user.value ?? '' },

@@ -295,7 +295,7 @@ function ReplayBar({ session }: { session: DisplayClientSession }) {
   );
 }
 
-const RES_WORDS: Record<string, string> = { PT1S: 'Readings (1 s)', PT1M: '1-minute summaries', PT1H: 'Hourly summaries' };
+const RES_WORDS: Record<string, string> = { PT1S: '1 s', PT1M: '1 min', PT1H: '1 h' };
 
 const clock = (t: number) => iso(t).replace('T', ' ').replace('Z', '');
 
@@ -399,7 +399,6 @@ function Favourites({ session }: { session: DisplayClientSession }) {
   const [open, setOpen] = useState(false);
   const anchor = useRef<HTMLButtonElement>(null);
   const [label, setLabel] = useState('');
-  const [note, setNote] = useState('');
   const [tagText, setTagText] = useState('');
   const [filter, setFilter] = useState<string[]>([]);
   const [res, setRes] = useState('');
@@ -436,11 +435,10 @@ function Favourites({ session }: { session: DisplayClientSession }) {
   const save = async (e: FormEvent) => {
     e.preventDefault();
     if (spanBad || !favWin) return setError('Give the period as a whole number, 1 or more.');
-    const err = await session.saveDoi(label, note, res, parseTags(tagText), favWin);
+    const err = await session.saveDoi(label, res, parseTags(tagText), favWin);
     setError(err);
     if (!err) {
       setLabel('');
-      setNote('');
       setTagText('');
     }
   };
@@ -487,7 +485,6 @@ function Favourites({ session }: { session: DisplayClientSession }) {
               </dl>
               <form className="dc-doi-save" onSubmit={save}>
                 <input placeholder="Name" value={label} onChange={(e) => setLabel(e.target.value)} data-testid="doi-label" aria-label="Name" />
-                <input placeholder="Why it was kept (optional)" value={note} onChange={(e) => setNote(e.target.value)} data-testid="doi-note" aria-label="Note" />
                 <input placeholder="Tags, comma separated" value={tagText} onChange={(e) => setTagText(e.target.value)} data-testid="doi-tags" aria-label="Tags"
                   list="doi-tag-list" title={tags.length ? `Tags in use: ${tags.map((t) => t.tag).join(', ')}` : 'Comma separated, for filtering the saved list'} />
                 <datalist id="doi-tag-list">{tags.map((t) => <option key={t.tag} value={t.tag} />)}</datalist>
