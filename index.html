@@ -1226,9 +1226,10 @@ analyst's saved records with name, dataset and span. Each can be
 tag in use, with how many records carry it; picking tags shows only the
 records carrying every one picked. Records saved without tags still
 list, open and compare.</li>
-<li><strong>FR-106</strong> <strong>Opening</strong> a record
-regenerates it from the server, as the record describes, whatever the
-current dataset. It is labelled with its dataset and span.</li>
+<li><strong>FR-106</strong> <strong>Opening</strong> a record draws no
+chart of its own: it makes the record's dataset current and sets the
+period (or the Whole dataset range) and the time to the record's span,
+whatever the current dataset. The views keep their fields (D-367).</li>
 <li><strong>FR-107</strong> <strong>Comparing</strong> two records draws
 them on one chart on <strong>elapsed time</strong> from each record's
 own start, labelled "elapsed", never as simultaneous. A finer resolution
@@ -1908,8 +1909,9 @@ still being processed says so (FR-35b)</td>
 </tr>
 <tr>
 <td><strong>AT-45</strong></td>
-<td>A saved data of interest, opened after switching dataset,
-regenerates exactly the same values</td>
+<td>A saved data of interest, opened after switching dataset, returns
+the replay to its dataset, period and time, and draws no chart of its
+own</td>
 <td>C3</td>
 </tr>
 <tr>
