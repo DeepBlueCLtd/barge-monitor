@@ -687,17 +687,18 @@ for (const backend of BACKENDS) {
       await page.locator('[data-testid="doi-tag"][data-tag="frost"]').click();
       await expect(items).toHaveCount(2);
       await page.locator('[data-testid="doi-tag"][data-tag="frost"]').click();
-      await page.keyboard.press('Escape');
-      // Mission C imported: its five come alive, and one opens.
-      await page.getByTestId('dataset-button').click();
-      await page.getByTestId(`open-${C}`).click();
+      // FR-96: a greyed one still opens: "Import and open" imports Mission C, then opens the favourite's window.
+      const bancroft = items.filter({ hasText: 'Bancroft Basin' });
+      await expect(bancroft.getByTestId('doi-open')).toHaveText('Import and open');
+      await bancroft.getByTestId('doi-open').click();
       await viewing(page, C);
+      // At the favourite's own window, which ends at 11:45.
+      await expect.poll(async () => (await shown(page)).time, { timeout: SLOW }).toBe(Date.parse('2031-04-21T11:45:00Z') / 1000);
+      // Mission C imported: its five come alive.
       await star.click();
       await expect(page.locator('[data-testid="doi-item"][data-greyed="false"]')).toHaveCount(5, { timeout: SLOW });
-      const bancroft = items.filter({ hasText: 'Bancroft Basin' });
       await expect(bancroft).toHaveAttribute('data-greyed', 'false');
-      await bancroft.getByTestId('doi-open').click();
-      await expect(page.getByTestId('chips')).toBeVisible({ timeout: SLOW });
+      await expect(bancroft.getByTestId('doi-open')).toHaveText('Open');
       // Removed, it stays removed: the workspace is no longer fresh.
       if (!(await page.getByTestId('favourites-popup').isVisible())) await star.click();
       await items.filter({ hasText: 'Gas Street Basin' }).getByTestId('doi-remove').click();

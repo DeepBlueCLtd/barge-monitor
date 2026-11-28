@@ -538,6 +538,8 @@ function Favourites({ session, seeds }: { session: DisplayClientSession; seeds: 
 function DoiRow({ item, picked, onPick, session, onOpened }: { item: DoiItem; picked: boolean; onPick: () => void; session: DisplayClientSession; onOpened: () => void }) {
   const r = item.record;
   const greyed = item.greyed;
+  // FR-96: a record whose file is not imported can still be opened: the file is imported first.
+  const importable = session.importable(r);
   return (
     <li className={greyed ? 'greyed' : ''} data-testid="doi-item" data-label={r.label} data-greyed={greyed ? 'true' : 'false'}>
       <input type="checkbox" checked={picked} disabled={!!greyed} title={greyed ? `Cannot be compared: ${greyed}` : undefined} onChange={onPick} aria-label={`Pick ${r.label} to compare`} data-testid="doi-pick" />
@@ -546,10 +548,10 @@ function DoiRow({ item, picked, onPick, session, onOpened }: { item: DoiItem; pi
       {!!r.tags?.length && <span className="dc-doi-rowtags" data-testid="doi-item-tags">{r.tags.map((t) => <span key={t} className="dc-tag">{t}</span>)}</span>}
       {greyed && <span className="dc-greyed" data-testid="doi-greyed">{greyed}</span>}
       <span className="dc-doi-actions">
-        <button className="dc-btn small" disabled={!!greyed} title={greyed ? `Cannot be opened: ${greyed}` : undefined} onClick={() => {
+        <button className="dc-btn small" disabled={!!greyed && !importable} title={importable ? `Imports ${importable.file}, then opens this` : greyed ? `Cannot be opened: ${greyed}` : undefined} onClick={() => {
           void session.openDoi(item);
           onOpened();
-        }} data-testid="doi-open">Open</button>
+        }} data-testid="doi-open">{importable ? 'Import and open' : 'Open'}</button>
         <button className="dc-btn small" onClick={() => void session.removeDoi(item)} data-testid="doi-remove">Remove</button>
       </span>
     </li>
