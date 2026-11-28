@@ -14,7 +14,7 @@ import { useStore } from '../shell/store';
 import { essentialLabel } from './discovery';
 import { problemText } from './fields';
 import { iso, PERIODS, Span, spanOf, spanSeconds, SpanUnit, UNITS } from './plan';
-import { CatalogueEntry, clientSession, DisplayClientSession, DoiItem, hasTags, parseTags, tagsOf } from './session';
+import { CatalogueEntry, clientSession, DisplayClientSession, DoiItem, DoiSeed, hasTags, parseTags, tagsOf } from './session';
 import { PanelGrid } from './views/PanelGrid';
 import { ClusterView, ErrorBarView, HeatmapView, LineView, OpenedView } from './views/views';
 
@@ -25,11 +25,12 @@ export interface DemoAccount {
   note: string;
 }
 
-export function DisplayClient({ demoAccounts = [] }: { demoAccounts?: DemoAccount[] }) {
+/** `seedFavourites`: ready-made favourites, added when a user with none ever saved first opens Favourites. */
+export function DisplayClient({ demoAccounts = [], seedFavourites = [] }: { demoAccounts?: DemoAccount[]; seedFavourites?: DoiSeed[] }) {
   const session = clientSession;
   const phase = useStore(session.phase);
   if (phase === 'login' || phase === 'locked') return <Login session={session} demoAccounts={demoAccounts} locked={phase === 'locked'} />;
-  return <Main session={session} />;
+  return <Main session={session} seeds={seedFavourites} />;
 }
 
 // --- login and lock (FR-97 to FR-102) ---------------------------------------------------------------------------
@@ -118,7 +119,7 @@ function Popup({ open, onClose, anchor, label, testid, children }: {
 }
 
 // --- after login ---------------------------------------------------------------------------------------------
-function Main({ session }: { session: DisplayClientSession }) {
+function Main({ session, seeds }: { session: DisplayClientSession; seeds: DoiSeed[] }) {
   const phase = useStore(session.phase);
   const user = useStore(session.user);
   const discovery = useStore(session.discovery);
@@ -134,7 +135,7 @@ function Main({ session }: { session: DisplayClientSession }) {
       <div className="dc-status">
         <span data-testid="dc-user">Logged in as <b>{user}</b></span>
         {discovery && !discovery.rejected && <DatasetSelector session={session} />}
-        {discovery && !discovery.rejected && <Favourites session={session} />}
+        {discovery && !discovery.rejected && <Favourites session={session} seeds={seeds} />}
         <span className="dc-phase" data-testid="dc-phase">{phase === 'handshake' ? 'Discovering what the server offers…' : phase === 'unreachable' ? 'Server not answering' : ''}</span>
         {/* D-357: the request in hand during the handshake, for a viewer to follow the interrogation. */}
         {phase === 'handshake' && handshakeRequest && <code className="dc-handshake-request" data-testid="dc-handshake-request">{handshakeRequest}</code>}
@@ -389,7 +390,7 @@ function Selectors({ session }: { session: DisplayClientSession }) {
 }
 
 // --- Favourites: data of interest (FR-104 to FR-108) ------------------------------------------------------------
-function Favourites({ session }: { session: DisplayClientSession }) {
+function Favourites({ session, seeds }: { session: DisplayClientSession; seeds: DoiSeed[] }) {
   const items = useStore(session.dois);
   const view = useStore(session.view);
   const replay = useStore(session.clock.state);
@@ -405,6 +406,9 @@ function Favourites({ session }: { session: DisplayClientSession }) {
   const [error, setError] = useState<string | null>(null);
   const [picked, setPicked] = useState<string[]>([]);
   const close = () => setOpen(false);
+  useEffect(() => {
+    if (open) void session.seedDois(seeds);
+  }, [open, session, seeds]);
   const win = view && replay ? session.dataWindow() : null;
   const saved = win ? session.isSaved() : false;
   const resOptions = view ? session.availableRes() : [];
@@ -531,6 +535,8 @@ function Favourites({ session }: { session: DisplayClientSession }) {
 function DoiRow({ item, picked, onPick, session, onOpened }: { item: DoiItem; picked: boolean; onPick: () => void; session: DisplayClientSession; onOpened: () => void }) {
   const r = item.record;
   const greyed = item.greyed;
+  // FR-96: a record whose file is not imported can still be opened: the file is imported first.
+  const importable = session.importable(r);
   return (
     <li className={greyed ? 'greyed' : ''} data-testid="doi-item" data-label={r.label} data-greyed={greyed ? 'true' : 'false'}>
       <input type="checkbox" checked={picked} disabled={!!greyed} title={greyed ? `Cannot be compared: ${greyed}` : undefined} onChange={onPick} aria-label={`Pick ${r.label} to compare`} data-testid="doi-pick" />
@@ -539,10 +545,10 @@ function DoiRow({ item, picked, onPick, session, onOpened }: { item: DoiItem; pi
       {!!r.tags?.length && <span className="dc-doi-rowtags" data-testid="doi-item-tags">{r.tags.map((t) => <span key={t} className="dc-tag">{t}</span>)}</span>}
       {greyed && <span className="dc-greyed" data-testid="doi-greyed">{greyed}</span>}
       <span className="dc-doi-actions">
-        <button className="dc-btn small" disabled={!!greyed} title={greyed ? `Cannot be opened: ${greyed}` : undefined} onClick={() => {
+        <button className="dc-btn small" disabled={!!greyed && !importable} title={importable ? `Imports ${importable.file}, then opens this` : greyed ? `Cannot be opened: ${greyed}` : undefined} onClick={() => {
           void session.openDoi(item);
           onOpened();
-        }} data-testid="doi-open">Open</button>
+        }} data-testid="doi-open">{importable ? 'Import and open' : 'Open'}</button>
         <button className="dc-btn small" onClick={() => void session.removeDoi(item)} data-testid="doi-remove">Remove</button>
       </span>
     </li>

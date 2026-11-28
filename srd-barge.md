@@ -514,7 +514,8 @@ client's own (§8.6).
 - **FR-96 (4.6)** A data of interest that cannot be resolved is listed **greyed**, saying
   why: its source is no longer permitted (FR-96a), or its file is not imported, naming the
   file. A record names the file, not a server identifier, so importing that file again
-  restores it. Reset instance does **not** grey records: it deletes them with everything
+  restores it; its Open reads "Import and open", importing that file and then opening the
+  record. Reset instance does **not** grey records: it deletes them with everything
   else (FR-50a).
 - **FR-96a (4.5)** A user can only save data of interest from sources they can see. If a
   user's role later loses emissions, any of their records naming CO₂ sources is listed

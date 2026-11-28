@@ -109,6 +109,19 @@ export function hasTags(r: DoiRecord, tags: string[]): boolean {
   return tags.every((t) => own.has(t.toLowerCase()));
 }
 
+/** A ready-made favourite, handed in by the shell, before the catalogue fills in its dataset by file name. */
+export interface DoiSeed {
+  label: string;
+  note: string;
+  tags: string[];
+  /** The recording's file name, as the data folder lists it. */
+  file: string;
+  start: string;
+  end: string;
+  resolution: Resolution;
+  sources: { system: string; output: string; fields: string[] }[];
+}
+
 export interface DoiItem {
   id: string;
   record: DoiRecord;
@@ -269,6 +282,10 @@ export class DisplayClientSession {
   private lastHandshake = 0;
   private lastRetry = 0;
 
+  /** The favourite to open once the import its Open started is done (FR-96). */
+  private pendingDoi: DoiRecord | null = null;
+  /** Ready-made favourites are being added (seedDois): once at a time. */
+  private seeding = false;
   constructor() {
     if (typeof window !== 'undefined') {
       const touch = () => {
@@ -590,7 +607,12 @@ export class DisplayClientSession {
       this.importing.set(null);
       this.notify(`${e.file} imported.`);
       await this.connect();
-      if (this.live(http)) await this.openDataset(http, e.dataset, null);
+      // A favourite whose Open asked for this import (FR-96) opens at its own window.
+      const want = this.pendingDoi;
+      this.pendingDoi = null;
+      if (!this.live(http)) return;
+      if (want && this.datasetOf(want) === e.dataset) await this.restoreWindow(http, want);
+      else await this.openDataset(http, e.dataset, null);
     }
   }
 
@@ -1207,13 +1229,20 @@ export class DisplayClientSession {
     const d = this.discovery.value;
     if (!d) return null;
     const ds = this.datasetOf(r);
-    if (!ds) return `Not imported: import ${r.dataset.file} to restore it.`;
+    if (!ds) return `Not imported: Open imports ${r.dataset.file} first.`;
     const gone = (r.sources ?? []).filter((s) => {
       const x = findDatastream(d, s.system, `${s.output}__${ds}`);
       return x && d.refused.has(x.id);
     });
     if (gone.length) return 'No longer permitted: a source it names is not available to you.';
     return null;
+  }
+
+  /** A record whose file is in the data folder but not imported: its Open imports the file, then opens it (FR-96). */
+  importable(r: DoiRecord): CatalogueEntry | null {
+    if (this.datasetOf(r)) return null;
+    const e = this.catalogue.value.filter((x) => x.sha256 === r.dataset.sha256).pop();
+    return e && !OPENABLE.has(e.status) ? e : null;
   }
 
   /** The dataset a record names, found again by the file's content hash (FR-96). */
@@ -1282,6 +1311,37 @@ export class DisplayClientSession {
       && it.record.resolution === res && JSON.stringify(it.record.sources) === sources);
   }
 
+  /**
+   * Ready-made favourites, added once to a workspace that has never held one: one with no data-of-interest datastream
+   * (interfaces §11). Removing them afterwards keeps them removed; Reset instance makes the workspace fresh again. A
+   * seed whose file the catalogue does not list is left out. Each is saved as the analyst would save it.
+   */
+  async seedDois(seeds: DoiSeed[]) {
+    if (this.seeding || !seeds.length || this.workspace() || !this.discovery.value || !this.user.value) return;
+    this.seeding = true;
+    try {
+      const ws = await this.act((http) => this.workspaceStream(http));
+      if (!ws) return;
+      const at = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
+      for (const [i, sd] of seeds.entries()) {
+        const e = this.catalogue.value.find((x) => x.file === sd.file);
+        if (!e) continue;
+        const record: DoiRecord = {
+          version: 1, label: sd.label, note: sd.note, ...(sd.tags.length ? { tags: sd.tags } : {}),
+          dataset: { file: e.file, size: e.size, modified: e.modified, sha256: e.sha256 },
+          start: sd.start, end: sd.end, resolution: sd.resolution, aggregation: 'as-stored', sources: sd.sources,
+          created: { at, by: this.user.value ?? '' },
+        };
+        const r = await this.act((http) => http.request('POST', `datastreams/${ws.id}/observations`, {},
+          { time: iso(Date.now() / 1000), doi_id: `seed-${i + 1}`, action: 'save', record: JSON.stringify(record) }, SWE));
+        if (!r || r.status >= 300) break;
+      }
+      await this.act((http) => this.readDois(http));
+    } finally {
+      this.seeding = false;
+    }
+  }
+
   async removeDoi(item: DoiItem) {
     const ws = this.workspace();
     if (!ws) return;
@@ -1331,6 +1391,17 @@ export class DisplayClientSession {
 
   /** Opening a record draws no chart of its own: it returns the replay to the record (FR-106, D-367). */
   async openDoi(item: DoiItem) {
+    const imp = this.importable(item.record);
+    if (imp) {
+      if (this.importing.value || imp.status === 'importing') {
+        this.notify('Another file is being imported: one import at a time.', true);
+        return;
+      }
+      this.pendingDoi = item.record;
+      this.notify(`Importing ${imp.file} to open ${item.record.label}.`);
+      this.open(imp);
+      return;
+    }
     if (item.greyed) {
       this.notify(item.greyed, true);
       return;
