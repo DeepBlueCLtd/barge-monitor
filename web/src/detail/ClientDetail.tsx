@@ -3,7 +3,9 @@
 // inside the frame is the delivered system; everything outside it is the
 // demonstrator. The frame is a dark bezel with a stand, drawn plainly (VS-19).
 import { DisplayClient } from '../client/DisplayClient';
+import { MISSION_A } from '../config';
 import { DEMO_LOGINS } from '../shell/demoAccounts';
+import { DEMO_FAVOURITES } from '../shell/demoFavourites';
 import { MessageStrip } from './MessageStrip';
 
 export function ClientDetail() {
@@ -13,7 +15,8 @@ export function ClientDetail() {
         <div className="monitor" data-testid="monitor">
           <div className="bezel">
             <div className="screen">
-              <DisplayClient demoAccounts={DEMO_LOGINS} />
+              {/* The tests' ?mission-a starts every workspace empty, as their counts of Favourites expect. */}
+              <DisplayClient demoAccounts={DEMO_LOGINS} seedFavourites={MISSION_A ? [] : DEMO_FAVOURITES} />
             </div>
           </div>
           <div className="neck" />

@@ -109,6 +109,19 @@ export function hasTags(r: DoiRecord, tags: string[]): boolean {
   return tags.every((t) => own.has(t.toLowerCase()));
 }
 
+/** A ready-made favourite, handed in by the shell, before the catalogue fills in its dataset by file name. */
+export interface DoiSeed {
+  label: string;
+  note: string;
+  tags: string[];
+  /** The recording's file name, as the data folder lists it. */
+  file: string;
+  start: string;
+  end: string;
+  resolution: Resolution;
+  sources: { system: string; output: string; fields: string[] }[];
+}
+
 export interface DoiItem {
   id: string;
   record: DoiRecord;
@@ -269,6 +282,8 @@ export class DisplayClientSession {
   private lastHandshake = 0;
   private lastRetry = 0;
 
+  /** Ready-made favourites are being added (seedDois): once at a time. */
+  private seeding = false;
   constructor() {
     if (typeof window !== 'undefined') {
       const touch = () => {
@@ -1280,6 +1295,37 @@ export class DisplayClientSession {
     const sources = JSON.stringify(this.currentSources(res));
     return this.dois.value.some((it) => it.record.dataset.sha256 === e.sha256 && it.record.start === iso(w[0]) && it.record.end === iso(w[1])
       && it.record.resolution === res && JSON.stringify(it.record.sources) === sources);
+  }
+
+  /**
+   * Ready-made favourites, added once to a workspace that has never held one: one with no data-of-interest datastream
+   * (interfaces §11). Removing them afterwards keeps them removed; Reset instance makes the workspace fresh again. A
+   * seed whose file the catalogue does not list is left out. Each is saved as the analyst would save it.
+   */
+  async seedDois(seeds: DoiSeed[]) {
+    if (this.seeding || !seeds.length || this.workspace() || !this.discovery.value || !this.user.value) return;
+    this.seeding = true;
+    try {
+      const ws = await this.act((http) => this.workspaceStream(http));
+      if (!ws) return;
+      const at = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
+      for (const [i, sd] of seeds.entries()) {
+        const e = this.catalogue.value.find((x) => x.file === sd.file);
+        if (!e) continue;
+        const record: DoiRecord = {
+          version: 1, label: sd.label, note: sd.note, ...(sd.tags.length ? { tags: sd.tags } : {}),
+          dataset: { file: e.file, size: e.size, modified: e.modified, sha256: e.sha256 },
+          start: sd.start, end: sd.end, resolution: sd.resolution, aggregation: 'as-stored', sources: sd.sources,
+          created: { at, by: this.user.value ?? '' },
+        };
+        const r = await this.act((http) => http.request('POST', `datastreams/${ws.id}/observations`, {},
+          { time: iso(Date.now() / 1000), doi_id: `seed-${i + 1}`, action: 'save', record: JSON.stringify(record) }, SWE));
+        if (!r || r.status >= 300) break;
+      }
+      await this.act((http) => this.readDois(http));
+    } finally {
+      this.seeding = false;
+    }
   }
 
   async removeDoi(item: DoiItem) {

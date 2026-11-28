@@ -34,7 +34,8 @@ export const RUN_PACE_MS = (() => {
   return Number.isFinite(s) && s > 0 ? Math.min(s, 5000) : 0;
 })();
 /** `?mission-a`, for tests only (D-366): import Mission A silently at startup, as every load did before. Without it the
- * page opens with no dataset loaded, and the user opens one from the catalogue. */
+ * page opens with no dataset loaded, and the user opens one from the catalogue. It also leaves out the ready-made Favourites
+ * (shell/demoFavourites.ts), so that every workspace starts empty, as the tests' counts of Favourites expect. */
 export const MISSION_A = urlParam('mission-a') !== null;
 /**
  * FR-124 (D-360): the adoption merge, in steps. The opening's lines fade and the Data server card appears (intro); the
