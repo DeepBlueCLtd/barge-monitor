@@ -119,8 +119,13 @@ export function findControlStreamByInput(d: Discovery, inputName: string): Contr
 /** Usable: listed, and not refused. */
 export const readable = (d: Discovery, x: DatastreamInfo) => !d.refused.has(x.id);
 
-export async function handshake(http: ClientHttp): Promise<Discovery> {
-  http.paced = true;
+/**
+ * The full handshake (FR-42). `paced`: each request waits until the one before has been drawn arriving (FR-42a),
+ * which the handshake after login does; the handshakes repeated later (after an import, when models' outputs appear,
+ * after unreachability) run at the server's speed, so that a dataset opens without the drawn wait (D-368).
+ */
+export async function handshake(http: ClientHttp, paced = true): Promise<Discovery> {
+  http.paced = paced;
   try {
     await http.get('');
     const conf: any = await http.get('conformance');
