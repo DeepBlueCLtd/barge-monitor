@@ -469,12 +469,13 @@ export class DisplayClientSession {
     const http = this.http;
     if (!this.live(http)) return false;
     this.phase.set('handshake');
+    this.handshakeRequest.set(null);
     this.lastHandshake = Date.now();
     this.wantHandshake = false;
     this.handshakeFor = null;
     let d: Discovery;
     try {
-      d = await handshake(http);
+      d = await handshake(http, first); // only the handshake after login is drawn one request at a time (D-368)
     } catch (e) {
       if (e instanceof Unauthorized) {
         if (first) {
@@ -953,7 +954,7 @@ export class DisplayClientSession {
         await this.readRuns(http);
         // A model that has not yet declared its outputs for the dataset (no runs log at the handshake): discover again (FR-44).
         const logs = new Set(this.runs.value.map((l) => l.ds.systemUid));
-        if ((this.view.value?.awaited ?? []).some((e) => !logs.has(e.system)) && Date.now() - this.lastHandshake > 4000) this.handshakeFor = this.view.value!.id;
+        if ((this.view.value?.awaited ?? []).some((e) => !logs.has(e.system)) && Date.now() - this.lastHandshake > 2000) this.handshakeFor = this.view.value!.id;
         if (!this.preparing().length && !this.reload && !this.importing.value && !this.statusWatch.length && !this.awaitingCommand) this.watchUntil = 0;
       }
       if (playing || this.reload) {
