@@ -998,8 +998,9 @@ self-configuration</h3>
 <li><strong>FR-42 (4.4)</strong> The handshake happens <strong>after
 login</strong> and is standard discovery only, finding resources by
 unique id and output name.</li>
-<li><strong>FR-42a</strong> The handshake is drawn one request at a
-time.</li>
+<li><strong>FR-42a</strong> The handshake after login is drawn one
+request at a time; a handshake repeated later (after an import, FR-44;
+after unreachability, FR-48) runs at the server's speed (D-368).</li>
 <li><strong>FR-43 (4.4)</strong> The field list is built <strong>for the
 current dataset</strong>, and rebuilt when the current dataset changes,
 without a full handshake.</li>
@@ -2181,10 +2182,9 @@ reads, refusing delete, private workspaces, an internal endpoint for
 receivers, and no browser login dialog. Each is to be confirmed with the
 OpenSensorHub team.</p></li>
 <li><p><strong>Handshakes after imports (4.6).</strong> A full handshake
-after every import (FR-44) is drawn one request at a time (FR-42a), and
-it grows with every dataset imported. If it gets in the way of a
-demonstration, a handshake scoped to the dataset is the
-alternative.</p></li>
+follows every import (FR-44) and grows with every dataset imported. It
+is no longer paced (D-368); if it still gets in the way, a handshake
+scoped to the dataset is the alternative.</p></li>
 <li><p><strong>Retention.</strong> Results are appended per run and per
 dataset; a long-lived instance grows until Reset instance.</p></li>
 <li><p><strong>Resampling.</strong> Reserved in <code>aggregation</code>
