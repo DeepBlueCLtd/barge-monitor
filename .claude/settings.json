@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(curl -d * ntfy.sh/iancc2025)",
+      "Bash(curl * https://ntfy.sh/iancc2025)"
+    ]
+  }
+}
