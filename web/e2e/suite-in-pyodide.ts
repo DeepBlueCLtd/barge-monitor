@@ -104,14 +104,14 @@ export async function runWithClient(page: Page, python: string): Promise<string>
             return resolve({
               status: d.status, headers: d.headers, body: new Uint8Array(0),
               stream: {
-                next: (ms: number) => new Promise<string | null>((ok) => {
+                next: (ms: number) => new Promise<string | undefined>((ok) => {
                   const take = () => {
                     if (lines.length) return ok(lines.shift()!);
-                    if (ended) return ok(null);
+                    if (ended) return ok(undefined); // undefined, not null: Python's None
                     return false;
                   };
                   if (take() !== false) return;
-                  const t = setTimeout(() => { wake = null; ok(null); }, ms);
+                  const t = setTimeout(() => { wake = null; ok(undefined); }, ms);
                   wake = () => { if (take() !== false) { clearTimeout(t); wake = null; } };
                 }),
                 close: () => { reply.port1.postMessage({ cancel: true }); setTimeout(() => reply.port1.close(), 100); },

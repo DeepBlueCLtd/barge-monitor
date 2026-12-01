@@ -221,7 +221,7 @@ for (const backend of BACKENDS) {
       expect(Math.abs(fast - slow)).toBeLessThanOrEqual(Math.max(2, slow * 0.15));
       // FR-63b: never a read beyond the replay time.
       const time = Date.parse((await bar(page).getAttribute('data-time'))!) / 1000;
-      const ends = since(log, t0).map((x) => new URL(x.url).searchParams.get('phenomenonTime')).filter((p): p is string => !!p).map((p) => Date.parse(p.split('/')[1]) / 1000);
+      const ends = since(log, t0).map((x) => /phenomenonTime le ([^ )]+)/.exec(new URL(x.url).searchParams.get('$filter') ?? '')?.[1]).filter((p): p is string => !!p).map((p) => Date.parse(p) / 1000);
       expect(ends.length).toBeGreaterThan(10);
       expect(Math.max(...ends)).toBeLessThanOrEqual(time + 1);
       // The replay bar drives the client's clock, and the status box mirrors it (interfaces §8; D-362: the top bar no more).
