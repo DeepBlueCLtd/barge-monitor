@@ -1116,11 +1116,11 @@ export class DisplayClientSession {
     const w = this.window();
     const s = this.clock.state.value;
     if (!d || !w || !s) return;
-    // A Task carries no sender: a selection naming CO₂ goes to the capability on Analysis's restricted Thing, which only
-    // an account allowed CO₂ sees and may task (FR-112a); anyone else's is sent to the open one, which rejects it.
-    const co2 = this.currentSources().some((x) => /co2/i.test(x.system) || x.fields.some((f) => /co2/i.test(f)));
+    // A Task carries no sender, so where the same capability is offered on a model's Thing and on a Thing beneath it,
+    // the one beneath is used: the server shows it only to accounts it serves, and it serves every source they can see
+    // (FR-112a). Other accounts see only the model's own, which refuses a source they may not use.
     const caps = d.controlstreams.filter((x) => x.inputName === 'clustering');
-    const cs = (co2 ? caps.find((x) => x.systemUid.endsWith(':restricted')) : null) ?? caps.find((x) => !x.systemUid.endsWith(':restricted')) ?? findControlStreamByInput(d, 'clustering');
+    const cs = caps.find((x) => caps.some((y) => y !== x && d.systems.get(x.systemId)?.parent === y.systemUid)) ?? caps[0] ?? findControlStreamByInput(d, 'clustering');
     if (!cs) {
       this.notify('Clustering is not offered by this server.', true);
       return;

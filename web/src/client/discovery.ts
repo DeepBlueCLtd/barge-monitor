@@ -5,7 +5,7 @@
 // Discovery happens only here (FR-44): after an import completes the client repeats it whole.
 //
 // FR-118: the server's Projects decide what an account sees. A restricted Thing and its datastreams are absent
-// from every listing to an account without a role in their Project (FROST's Projects plugin, §9.3), so the client
+// from every listing to an account outside their Project (FROST's Projects plugin, §9.3), so the client
 // never learns of them: nothing is reported missing and no dataset becomes degraded because of them. A datastream
 // that answers 403 or 404 when read is left out too (`refused`), as one gone since the handshake.
 //

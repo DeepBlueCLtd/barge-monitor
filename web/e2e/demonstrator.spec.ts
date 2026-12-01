@@ -27,7 +27,7 @@ function clientLog(page: Page): Logged[] {
   return log;
 }
 const since = (log: Logged[], t: number) => log.filter((x) => x.at >= t);
-const landing = (u: string) => /\/demo\/api\/?$/.test(u);
+const landing = (u: string) => /\/demo\/api\/v1\.1\/?$/.test(u);
 
 async function open(page: Page, backend: string, extra = '') {
   await page.goto(`demo/?mission-a&backend=${backend}${extra}`);
@@ -163,7 +163,7 @@ for (const backend of BACKENDS) {
       await login(page);
       // FR-42: standard discovery after login: the service root, the profile Thing (FR-41), every Thing.
       expect(since(log, t0).some((x) => landing(x.url))).toBe(true);
-      expect(since(log, t0).some((x) => /profile\.json$/.test(x.url))).toBe(true);
+      expect(since(log, t0).some((x) => /\/Things\?.*profile/.test(decodeURIComponent(x.url)))).toBe(true);
       // After login: Mission A open and paused at its start (interfaces §8).
       await expect(page.getByTestId('dataset-button')).toContainText(A);
       await expect(bar(page)).toHaveAttribute('data-playing', 'false');

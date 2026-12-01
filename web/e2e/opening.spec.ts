@@ -264,7 +264,7 @@ for (const backend of BACKENDS) {
       await expect(page.getByTestId('opening-lead')).toHaveText(LEAD);
       expect(await page.getByTestId('opening-table').locator('tbody tr').evaluateAll((rs) => rs.map((r) => r.getAttribute('data-testid')))).toEqual(ROW_IDS.map((id) => `row-${id}`));
       for (const id of ROW_IDS) expect((await page.getByTestId(`row-${id}`).locator('td').nth(1).innerText()).trim()).not.toBe('');
-      await expect(page.getByTestId('row-sub-permissions')).toContainText('Who may see and change what');
+      await expect(page.getByTestId('row-sub-permissions')).toContainText('who may see, create and task what');
       await expect(page.getByTestId('written-either-way')).toHaveCount(0);
       // The table itself says nothing of what is written or adopted: there is no such column yet.
       expect(await page.getByTestId('opening-table').innerText()).not.toMatch(/written by us|adopted|unchanged|FROST/i);

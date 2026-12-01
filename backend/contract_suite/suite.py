@@ -517,7 +517,8 @@ async def restricted_things_are_absent(x: Ctx):
             "FeatureOfInterest": {"@iot.id": await x.feature("svc-importer")}}, "svc-importer")
         assert st == 201, (st, body)
         assert await owner.next_line(10), "the owner got no CO₂ observation on MQTT"
-        assert await friend.next_line(1.5) is None, "friend got a CO₂ observation on MQTT"
+        leak = await friend.next_line(1.5)
+        assert leak is None, f"friend got a CO₂ observation on MQTT: {leak[:300]}"
     finally:
         await friend.close()
         await owner.close()

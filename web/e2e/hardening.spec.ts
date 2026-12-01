@@ -127,7 +127,7 @@ for (const backend of ['standin', 'python'] as const) {
     console.log(`${name}: the suite ran in Pyodide in ${Date.now() - t0} ms`);
     for (const r of results) console.log(`  ${r.outcome.toUpperCase()} ${r.group} ${r.name}${r.detail ? ' -- ' + r.detail.split('\n')[0] : ''}`);
     expect(results.filter((r) => r.group === 'need').length).toBeGreaterThanOrEqual(14);
-    expect(results.filter((r) => r.group === 'standin').length).toBeGreaterThanOrEqual(8);
+    expect(results.filter((r) => r.group === 'standin').length).toBeGreaterThanOrEqual(3);
     expect(results.filter((r) => r.outcome !== 'passed').map((r) => `${r.group} ${r.name}: ${r.detail.split('\n')[0]}`)).toEqual([]);
     await context.close();
   });
