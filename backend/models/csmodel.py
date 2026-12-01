@@ -211,6 +211,7 @@ class Api:
         self._types: dict[tuple, dict] = {}  # (entity set, id) -> {field: SWE type}, in the record's order
         self._made: dict[str, tuple] = {}  # key -> (what, Thing uid, body) of what this model created
         self._projects: dict[str, int] = {}
+        self._thing_projects: dict[int, list] = {}
         self._feature: int | None = None
 
     def real(self) -> float:
@@ -227,6 +228,7 @@ class Api:
         self._ids.clear()
         self._types.clear()
         self._projects.clear()
+        self._thing_projects.clear()
         self._feature = None
 
     def iso(self, t: float) -> str:
@@ -355,13 +357,21 @@ class Api:
     def _uid_of(self, system_id: int) -> str:
         return next(u for u, i in self._systems.items() if i == system_id)
 
-    def stream_body(self, uid: str, body: dict) -> tuple[str, dict]:
+    async def thing_projects(self, system_id: int) -> list:
+        """A Thing's Projects, as references: a new Sensor or Actuator goes in the same ones (FROST's Projects rule:
+        an account creates one only in a Project where it holds ``create``)."""
+        if system_id not in self._thing_projects:
+            doc = await self._get(f"{V}/Things({system_id})/Projects?$select=id")
+            self._thing_projects[system_id] = [{"@iot.id": p["@iot.id"]} for p in doc.get("value", [])]
+        return self._thing_projects[system_id]
+
+    def stream_body(self, uid: str, body: dict, projects=()) -> tuple[str, dict]:
         """The entity set and the body of a new datastream for a record (``name``, ``outputName``, ``schema``)."""
         out = body["outputName"]
         rec = body["schema"]
         fields = [f for f in rec["fields"] if not (f["type"] == "Time" and f["name"] == "time")]
         sensor = {"name": f"{self.model} procedure", "description": f"How {uid} makes its outputs",
-                  "encodingType": "text/plain", "metadata": uid}
+                  "encodingType": "text/plain", "metadata": uid, "Projects": list(projects)}
         common = {"name": body.get("name", out), "description": body.get("description") or body.get("name", out),
                   "Sensor": sensor}
         if log_output(out):
@@ -384,7 +394,7 @@ class Api:
         self._made[key] = ("stream", uid, body)
         if await self.find(uid, body["outputName"]) is not None:
             return key
-        kind, made = self.stream_body(uid, body)
+        kind, made = self.stream_body(uid, body, await self.thing_projects(system_id))
         _, rh, _ = await self.request("POST", f"{V}/Things({system_id})/{kind}", made)
         self._remember(key, kind, {"@iot.id": self._located(rh), "properties": made["properties"]})
         return key
@@ -403,7 +413,8 @@ class Api:
         made = {"name": body.get("name", name), "description": body.get("description") or body.get("name", name),
                 "taskingParameters": body["schema"], "properties": {"inputName": name},
                 "Actuator": {"name": f"{self.model} actuator", "description": f"What carries out {uid}'s tasks",
-                             "encodingType": "text/plain", "metadata": uid}}
+                             "encodingType": "text/plain", "metadata": uid,
+                             "Projects": await self.thing_projects(system_id)}}
         _, rh, _ = await self.request("POST", f"{V}/Things({system_id})/TaskingCapabilities", made)
         self._ids[key] = ("TaskingCapabilities", self._located(rh))
         return key

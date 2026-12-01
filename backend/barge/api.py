@@ -35,8 +35,8 @@ it (the relay drops the header, D-226). A Thing the account may not read is **ab
 tasking capabilities and their tasks.
 
 The CSV importer (``importer.py``) is a module of this server: its datasets are stored
-MultiDatastreams under the sensors and the CO₂ analysers. ``/profile.json`` is served beside the API
-(FR-41). One thing here is scaffolding and says so: ``/demonstrator/referee`` (FR-37).
+MultiDatastreams under the sensors and the CO₂ analysers. The declared profile (FR-41) is the
+``properties/profile`` of the Thing ``urn:x-barge:profile``: a stock FROST serves nothing beside its API. One thing here is scaffolding and says so: ``/demonstrator/referee`` (FR-37).
 """
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ import html
 import json
 import math
 import re
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import numpy as np
 from fastapi import FastAPI, Request
@@ -54,7 +54,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from . import accounts as A
 from . import scoring
-from .server import SOSA, iso, iso_many, iso_real, parse_iso
+from .server import PROFILE_UID, SOSA, iso, iso_many, iso_real, parse_iso
 from .store import URN, Subscription, log_output
 from .tap import COMPONENTS
 
@@ -127,13 +127,13 @@ def letter_for_request(method: str, path: str) -> str:
     return "Q"
 
 
-def letter_for_response(status: int, path: str) -> str:
+def letter_for_response(status: int, path: str, query: str = "") -> str:
     path = path.rstrip("/")
     if status >= 400:
         return "H"
     if path.startswith(REFEREE):
         return "I"
-    if path.endswith("/profile.json"):
+    if PROFILE_UID in unquote(query):
         return "P"
     if path.endswith("/Observations"):
         return "O"
@@ -588,6 +588,15 @@ def create_app(rt) -> "Gate":
                 raise Refusal(400, f"field {f['name']}: its type {f['type']} is not {t.rsplit('/', 1)[-1]}")
         return fields
 
+    def procedure_projects(request, ent, entity):
+        """FROST's Projects rule for a new Sensor or Actuator (made inline): it names Projects, and the account
+        creates in each of them. An existing one, named by ``@iot.id``, is taken as it is."""
+        if not isinstance(ent, dict) or "@iot.id" in ent:
+            return
+        pids = [p.get("@iot.id") for p in ent.get("Projects") or [] if isinstance(p, dict)]
+        if not pids or not all(p in store().projects and "create" in access(request).roles(p) for p in pids):
+            raise Refusal(403, f"a new {entity} names Projects this account creates in")
+
     async def create_stream(request, kind, body, thing_id=None):
         entity = "MultiDatastream" if kind == "md" else "Datastream"
         need(body, "name", "description", "observationType", entity=entity)
@@ -616,6 +625,7 @@ def create_app(rt) -> "Gate":
                     raise Refusal(400, f"properties/resultSchema: {f!r} is not a supported SWE Common field")
         if not access(request).creates_under(s):
             raise Refusal(403, "this account may not create under this Thing")
+        procedure_projects(request, body["Sensor"], "Sensor")
         rec = {"type": "DataRecord", "name": "record", "label": body["name"],
                "fields": [{"type": "Time", "name": "time", "label": "Phenomenon time",
                            "definition": "http://www.opengis.net/def/property/OGC/0/SamplingTime"}] + list(fields)}
@@ -638,6 +648,7 @@ def create_app(rt) -> "Gate":
             raise Refusal(400, "properties/inputName names the capability here (§6)")
         if not access(request).creates_under(s):
             raise Refusal(403, "this account may not create under this Thing")
+        procedure_projects(request, body["Actuator"], "Actuator")
         c = store().create_controlstream(s["id"], name, body["name"], tp, owner=who(request).user,
                                          description=body["description"])
         return created(request, "TaskingCapabilities", c["id"])
@@ -861,10 +872,6 @@ def create_app(rt) -> "Gate":
         return JSONResponse(out, status_code=201)
 
     # --- the one route: SensorThings resource paths ------------------------------------------------------
-    @app.get("/profile.json", summary="Declared profile, beside the API (FR-41)")
-    async def profile(request: Request):
-        return srv().profile
-
     @app.post(REFEREE + "/{kind}", summary="Score a result against the manifest (demonstrator scaffolding)")
     async def referee(request: Request, kind: str):
         """Scored here, outside the model: a model never sees the manifest or the position (FR-37)."""
@@ -1121,7 +1128,7 @@ class Gate:
             out_headers.append((b"x-tap-hops", str(hops + 1).encode()))
             t2 = tap.begin_chain(chain_id, hops)
             summary = f"{status} {rel}" + (" (subscribed)" if streamed else "")
-            tap.emit("server", who, letter_for_response(status, rel), f"{model}: {summary}" if model else summary,
+            tap.emit("server", who, letter_for_response(status, rel, query), f"{model}: {summary}" if model else summary,
                      None if quiet else "MQTT topic open: messages follow as they are published" if streamed
                      else _shown(payload), model=model, quiet=quiet)
             tap.end_chain(t2)

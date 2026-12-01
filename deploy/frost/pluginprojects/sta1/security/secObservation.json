@@ -1,0 +1,170 @@
+{
+ "entries": [
+  {
+   "tableName": "OBSERVATIONS",
+   "wrappers": [
+    {
+     "@class": "de.fraunhofer.iosb.ilt.frostserver.persistence.pgjooq.utils.validator.ValidatorCUD",
+     "checkInsert": {
+      "@class": "de.fraunhofer.iosb.ilt.frostserver.persistence.pgjooq.utils.validator.CheckMulti",
+      "combineType": "OR",
+      "subChecks": [
+       {
+        "@class": "de.fraunhofer.iosb.ilt.frostserver.persistence.pgjooq.utils.validator.CheckUserHasRoles",
+        "checkType": "ANY",
+        "roles": [
+         "admin",
+         "create",
+         "observationcreate",
+         "obscreate"
+        ]
+       },
+       {
+        "@class": "de.fraunhofer.iosb.ilt.frostserver.persistence.pgjooq.utils.validator.CheckNavLinkQuery",
+        "targetNavLink": "Datastream",
+        "query": "$filter=Thing/Projects/UserProjectRoles/User/username eq principalName() and Thing/Projects/UserProjectRoles/Role/rolename in ('obscreate','create','admin')",
+        "emptyAllowed": false
+       },
+       {
+        "@class": "de.fraunhofer.iosb.ilt.frostserver.persistence.pgjooq.utils.validator.CheckNavLinkQuery",
+        "targetNavLink": "MultiDatastream",
+        "query": "$filter=Thing/Projects/UserProjectRoles/User/username eq principalName() and Thing/Projects/UserProjectRoles/Role/rolename in ('obscreate','create','admin')",
+        "emptyAllowed": false
+       }
+      ]
+     },
+     "checkUpdate": {
+      "@class": "de.fraunhofer.iosb.ilt.frostserver.persistence.pgjooq.utils.validator.CheckMulti",
+      "combineType": "OR",
+      "subChecks": [
+       {
+        "@class": "de.fraunhofer.iosb.ilt.frostserver.persistence.pgjooq.utils.validator.CheckUserHasRoles",
+        "checkType": "ANY",
+        "roles": [
+         "admin",
+         "update",
+         "observationupdate",
+         "obsupdate"
+        ]
+       },
+       {
+        "@class": "de.fraunhofer.iosb.ilt.frostserver.persistence.pgjooq.utils.validator.CheckMulti",
+        "combineType": "AND",
+        "subChecks": [
+         {
+          "@class": "de.fraunhofer.iosb.ilt.frostserver.persistence.pgjooq.utils.validator.CheckEntityQuery",
+          "query": "$filter=Datastream/Thing/Projects/UserProjectRoles/User/username eq principalName() and Datastream/Thing/Projects/UserProjectRoles/Role/rolename in ('obsupdate', 'update', 'admin')"
+         },
+         {
+          "@class": "de.fraunhofer.iosb.ilt.frostserver.persistence.pgjooq.utils.validator.CheckNavLinkQuery",
+          "targetNavLink": "Datastream",
+          "query": "$filter=Thing/Projects/UserProjectRoles/User/username eq principalName() and Thing/Projects/UserProjectRoles/Role/rolename in ('update','admin')",
+          "emptyAllowed": true
+         },
+         {
+          "@class": "de.fraunhofer.iosb.ilt.frostserver.persistence.pgjooq.utils.validator.CheckNavLinkEmpty",
+          "targetNavLink": "FeatureOfInterest",
+          "requiredState": "MUST_BE_EMPTY"
+         }
+        ]
+       }
+      ]
+     },
+     "checkDelete": {
+      "@class": "de.fraunhofer.iosb.ilt.frostserver.persistence.pgjooq.utils.validator.CheckMulti",
+      "combineType": "OR",
+      "subChecks": [
+       {
+        "@class": "de.fraunhofer.iosb.ilt.frostserver.persistence.pgjooq.utils.validator.CheckUserHasRoles",
+        "checkType": "ANY",
+        "roles": [
+         "admin",
+         "delete",
+         "observationdelete",
+         "obsdelete"
+        ]
+       },
+       {
+        "@class": "de.fraunhofer.iosb.ilt.frostserver.persistence.pgjooq.utils.validator.CheckEntityQuery",
+        "query": "$filter=Datastream/Thing/Projects/UserProjectRoles/User/username eq principalName() and Datastream/Thing/Projects/UserProjectRoles/Role/rolename in ('obsdelete', 'delete','admin')"
+       }
+      ]
+     }
+    },
+    {
+     "@class": "de.fraunhofer.iosb.ilt.frostserver.persistence.pgjooq.utils.validator.SecurityWrapperMulti",
+     "wrappers": [
+      {
+       "condition": {
+        "@class": "de.fraunhofer.iosb.ilt.frostserver.persistence.pgjooq.utils.validator.CheckUserHasRoles",
+        "checkType": "ANY",
+        "roles": [
+         "read",
+         "observationread"
+        ]
+       },
+       "wrapper": {
+        "@class": "de.fraunhofer.iosb.ilt.frostserver.persistence.pgjooq.utils.validator.SecurityWrapperPass"
+       }
+      },
+      {
+       "condition": {
+        "@class": "de.fraunhofer.iosb.ilt.frostserver.persistence.pgjooq.utils.validator.CheckFixed",
+        "valid": true
+       },
+       "wrapper": {
+        "@class": "de.fraunhofer.iosb.ilt.frostserver.persistence.pgjooq.utils.validator.SecurityWrapperJoin",
+        "joins": [
+         {
+          "targetTable": "DATASTREAMS",
+          "targetAlias": "ds",
+          "joinOnSql": "t.\"DATASTREAM_ID\" = ds.\"ID\"",
+          "joinType": "LEFT"
+         },
+         {
+          "targetTable": "MULTI_DATASTREAMS",
+          "targetAlias": "mds",
+          "joinOnSql": "t.\"MULTI_DATASTREAM_ID\" = mds.\"ID\"",
+          "joinType": "LEFT"
+         },
+         {
+          "targetTable": "THINGS",
+          "targetAlias": "th",
+          "joinOnSql": "th.\"ID\" = coalesce(ds.\"THING_ID\", mds.\"THING_ID\")",
+          "joinType": "INNER"
+         },
+         {
+          "targetTable": "THING_PROJECTS",
+          "targetAlias": "tp",
+          "joinOnSql": "th.\"ID\" = tp.\"THING_ID\"",
+          "joinType": "INNER"
+         },
+         {
+          "targetTable": "PROJECTS",
+          "targetAlias": "pr",
+          "joinOnSql": "tp.\"PROJECT_ID\" = pr.\"ID\"",
+          "joinType": "INNER"
+         },
+         {
+          "targetTable": "USER_PROJECT_ROLE",
+          "targetAlias": "upr",
+          "joinOnSql": "pr.\"ID\" = upr.\"PROJECT_ID\"",
+          "joinType": "LEFT"
+         },
+         {
+          "targetTable": "USERS",
+          "targetAlias": "u",
+          "joinOnSql": "upr.\"USER_NAME\" = u.\"USER_NAME\" ",
+          "joinType": "LEFT"
+         }
+        ],
+        "where": "(pr.\"ISPUBLIC\" and not coalesce(ds.\"RESTRICTED\", mds.\"RESTRICTED\") and not th.\"RESTRICTED\") or u.\"USER_NAME\" = ?",
+        "usernameParameter": true
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

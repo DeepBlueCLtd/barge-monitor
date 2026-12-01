@@ -30,7 +30,45 @@ SOSA = "http://www.w3.org/ns/sosa/"
 # of D-252 is retired with the 4.1 display client (D-301).
 PROFILE = "profile.json"
 SENSORS = ("bow", "stern")
+PROFILE_UID = URN + "profile"  # the Thing whose properties/profile is the declared profile (FR-41)
 FEATURE = URN + "feature:barge"  # the FeatureOfInterest of every observation (FROST needs one: no Thing has a Location)
+
+
+def installation(profile: dict) -> list[dict]:
+    """The Things the configured server holds before anything runs (§6), in the order made: flat, each with its
+    ``uid``, its parent's uid, and its Project (``accounts.projects``). ``extra`` goes into its properties."""
+    out = [dict(key="barge", uid=URN + "platform:barge", name="Collection platform",
+                description="The uncrewed electric cargo barge. It records no position.", definition=SOSA + "Platform",
+                assetType="Platform", project="public")]
+    for s in SENSORS:
+        out.append(dict(key=s, uid=f"{URN}sensor:{s}", name=f"{s.capitalize()} sensor",
+                        description="Seven parameters at 1 Hz.", definition=SOSA + "Sensor", assetType="Equipment",
+                        parent=URN + "platform:barge", project="sensors"))
+        out.append(dict(key=f"{s}:co2", uid=f"{URN}sensor:{s}:co2", name=f"{s.capitalize()} CO₂ analyser",
+                        description="Carbon dioxide at the sensor, in parts per million. Restricted (FR-93).",
+                        definition=SOSA + "Sensor", assetType="Equipment", parent=f"{URN}sensor:{s}",
+                        project="emissions-sensors"))
+    out.append(dict(key="models", uid=URN + "process:models", name="Models",
+                    description="A home for models that turn sensor data into insight. Each model is a Thing of its "
+                    "own, created by the model itself.", definition=SOSA + "System", assetType="Process",
+                    project="public"))
+    for u in USERS:
+        out.append(dict(key=f"workspace:{u}", uid=f"{URN}workspace:{u}", name=f"Workspace of {u}",
+                        description="Data of interest saved by this user (FR-94).", definition=SOSA + "System",
+                        assetType="Other", project=f"workspace-{u}", owner=u))
+    # The declared profile (FR-41): a Thing's properties, read with credentials like everything else. A stock FROST
+    # serves no static files beside its API, so the profile lives in it.
+    out.append(dict(key="profile", uid=PROFILE_UID, name="Profile",
+                    description="The profile this server declares (FR-40, FR-41): properties/profile.",
+                    definition=SOSA + "System", assetType="Other", project="public", extra={"profile": profile}))
+    return out
+
+
+def installation_feature() -> dict:
+    return dict(uid=FEATURE, name="The barge", project="public",
+                description="What every observation is of: the barge and the air around it.")
+
+
 def contracts_dir() -> Path:
     here = Path(__file__).resolve().parent
     for cand in (here.parent / "contracts", here.parent.parent / "contracts"):
@@ -77,38 +115,19 @@ class Server:
 
     # --- the server's configuration: its systems -------------------------------------------------------
     def _configure(self) -> dict:
-        """What the configured FROST-Server holds before anything runs (``deploy/frost/setup.py`` makes the same):
-        the Projects (``accounts.projects``), the platform, its sensors and their CO₂ analysers (restricted), Models,
-        a workspace per user and the feature of interest every observation names. The CSV importer registers itself,
-        at each start (``importer.py``), and makes each dataset's MultiDatastreams."""
+        """What the configured FROST-Server holds before anything runs (``installation()``; ``deploy/frost/configure.py``
+        makes the same): the Projects, the Things and the feature of interest every observation names. The CSV
+        importer registers itself, at each start (``importer.py``), and makes each dataset's MultiDatastreams."""
         st = self.store
         pid = {name: st.add_project(name, public, description)["id"] for name, public, description in projects()}
-
-        def add(uid, label, description, feature, asset, parent=None, project="public", owner=None):
-            return st.add_system(uid, label, description, feature, asset, parent=parent, owner=owner,
-                                 projects=[pid[project]])
-
-        barge, _ = add(URN + "platform:barge", "Collection platform",
-                       "The uncrewed electric cargo barge. It records no position.", SOSA + "Platform", "Platform")
-        ids = {"barge": barge["id"]}
-        for s in SENSORS:
-            sensor, _ = add(f"{URN}sensor:{s}", f"{s.capitalize()} sensor", "Seven parameters at 1 Hz.",
-                            SOSA + "Sensor", "Equipment", parent=barge["uid"], project="sensors")
-            ids[s] = sensor["id"]
-            co2, _ = add(f"{URN}sensor:{s}:co2", f"{s.capitalize()} CO₂ analyser",
-                         "Carbon dioxide at the sensor, in parts per million. Restricted (FR-93).", SOSA + "Sensor",
-                         "Equipment", parent=sensor["uid"], project="emissions-sensors")
-            ids[f"{s}:co2"] = co2["id"]
-        models, _ = add(URN + "process:models", "Models",
-                        "A home for models that turn sensor data into insight. Each model is a Thing of its own, "
-                        "created by the model itself.", SOSA + "System", "Process")
-        ids["models"] = models["id"]
-        for u in USERS:
-            w, _ = add(f"{URN}workspace:{u}", f"Workspace of {u}", "Data of interest saved by this user (FR-94).",
-                       SOSA + "System", "Other", project=f"workspace-{u}", owner=u)
-            ids[f"workspace:{u}"] = w["id"]
-        st.add_feature(FEATURE, "The barge", "What every observation is of: the barge and the air around it.",
-                       projects=[pid["public"]])
+        ids = {}
+        for t in installation(self.profile):
+            s, _ = st.add_system(t["uid"], t["name"], t["description"], t["definition"], t["assetType"],
+                                 parent=t.get("parent"), owner=t.get("owner"), projects=[pid[t["project"]]],
+                                 properties=t.get("extra"))
+            ids[t["key"]] = s["id"]
+        f = installation_feature()
+        st.add_feature(f["uid"], f["name"], f["description"], projects=[pid[f["project"]]])
         return ids
 
     def phase(self) -> str:

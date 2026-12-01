@@ -55,7 +55,7 @@ class Stream:
 
 
 class Client:
-    """The suite's client over real HTTP; the internal endpoint is /api-internal beside the API."""
+    """The suite's client over real HTTP; MQTT topics are emulated as NDJSON streams at /mqtt."""
 
     def __init__(self, base):
         self.base = base
@@ -65,9 +65,9 @@ class Client:
             r = await c.request(method, path, params=params, json=body, headers=headers)
             return r.status_code, dict(r.headers), suite.read_body(r.content)
 
-    async def open_stream(self, path, params=None, headers=None, internal=False):
-        c = httpx.AsyncClient(base_url=self.base + ("api-internal/" if internal else ""), timeout=60)
-        cm = c.stream("GET", path, params=params, headers=headers)
+    async def open_topic(self, topic, headers=None):
+        c = httpx.AsyncClient(base_url=self.base, timeout=60)
+        cm = c.stream("GET", "mqtt", params={"topic": topic}, headers=headers)
         resp = await cm.__aenter__()
         return Stream(c, cm, resp)
 

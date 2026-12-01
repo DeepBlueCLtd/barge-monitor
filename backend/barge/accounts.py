@@ -12,7 +12,7 @@ the server reads the assignment on every request, so a change takes effect on th
 account reads a Thing when one of its Projects is public, or when it holds a role in one of them, and
 creates under a Thing only when it holds ``create`` in one of them. A role here maps onto *project
 roles*, worked out on every request from the account's current role, as the configured FROST holds
-them in its ``UserProjectRoles`` (``deploy/frost/setup.py`` writes the same table):
+them in its ``UserProjectRoles`` (``deploy/frost/configure.py`` writes the same table):
 
 * ``public`` (public): the platform, Models, the feature of interest; nobody creates there;
 * ``sensors`` (public): the bow and stern sensors; ``svc-importer`` creates;
@@ -23,7 +23,10 @@ them in its ``UserProjectRoles`` (``deploy/frost/setup.py`` writes the same tabl
   creates; CO₂ readers read and send it tasks;
 * ``workspace-{u}`` (private): user ``u``'s data of interest; ``u`` creates and reads.
 
-A service account with CO₂ also holds FROST's global ``read`` role, which reads every Thing.
+A service account with CO₂ also holds FROST's global ``read`` role, which reads every Thing. Every account
+holds ``user`` (FROST is set to need it to read or create at all, so that the global ``read`` and ``create``
+roles stay unused) and ``obspropcreate`` (ObservedProperties belong to no Project). A new Sensor or Actuator names
+its Thing's Projects (FROST's rule for them).
 """
 from __future__ import annotations
 
@@ -170,8 +173,10 @@ def project_roles(acct: Account, project: str) -> set[str]:
 
 
 def global_roles(acct: Account) -> set[str]:
-    """FROST's global roles: every account logs in (``user``); a service account with CO₂ reads everything."""
-    return {"user", "read"} if acct.role == SERVICE else {"user"}
+    """FROST's global roles: every account logs in (``user``) and may add ObservedProperties (``obspropcreate``:
+    FROST keeps them outside Projects, so no project role allows it); a service account with CO₂ reads everything."""
+    base = {"user", "obspropcreate"}
+    return base | {"read"} if acct.role == SERVICE else base
 
 
 def basic(user: str, password: str) -> str:
