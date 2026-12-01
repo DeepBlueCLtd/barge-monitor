@@ -172,7 +172,9 @@ for (const backend of BACKENDS) {
       const st = await call(page, 'POST', `${V}Things(${tid})/Datastreams`, user, {
         name: 'Task status', description: 'e2e', observationType: OM + 'OM_Observation', unitOfMeasurement: { name: null, symbol: null, definition: null },
         ObservedProperty: { name: 'status', definition: DEF + 'status', description: 'Task status' }, Sensor: sensor(projects),
-        properties: { outputName: 'status', resultSchema: { type: 'DataRecord', fields: [] } },
+        properties: { outputName: 'status', resultSchema: { type: 'DataRecord', fields: [
+          { type: 'Count', name: 'task', label: 'Task', definition: DEF + 'task' },
+          { type: 'Text', name: 'code', label: 'Status', definition: DEF + 'code' }] } },
       });
       expect(st.status, st.text).toBe(201);
       const statusId = idOf(st.headers.location);
