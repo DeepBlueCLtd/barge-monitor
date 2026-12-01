@@ -14,7 +14,7 @@ module.exports = async ({ github, context, state, detail }) => {
     status,
     '',
     `**Demonstrator preview:** ${url}demo/`,
-    `**Custom components (before OpenSensorHub):** ${url}demo/?hand-made`,
+    `**Custom components (before FROST-Server):** ${url}demo/?hand-made`,
     `**Documents preview:** ${url}`,
     '',
     'The links are persistent: they are updated on every push and stay after the PR closes.',
