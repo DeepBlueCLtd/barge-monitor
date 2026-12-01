@@ -25,7 +25,6 @@ import base64
 import json
 import traceback
 from pathlib import Path
-from urllib.parse import quote
 
 NEED, STANDIN = [], []
 URN = "urn:x-barge:"

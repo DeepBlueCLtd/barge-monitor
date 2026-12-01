@@ -40,7 +40,6 @@ MultiDatastreams under the sensors and the CO₂ analysers. The declared profile
 """
 from __future__ import annotations
 
-import asyncio
 import html
 import json
 import math
@@ -55,7 +54,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from . import accounts as A
 from . import scoring
 from .server import PROFILE_UID, SOSA, iso, iso_many, iso_real, parse_iso
-from .store import URN, Subscription, log_output
+from .store import URN, Subscription
 from .tap import COMPONENTS
 
 V = "/v1.1"
