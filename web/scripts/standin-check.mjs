@@ -147,9 +147,9 @@ try {
   const byUid = (await get(`${V}/Things${q({ $filter: `properties/uid eq '${URN}sensor:stern'` })}`)).json.value;
   check(byUid.length === 1 && byUid[0]['@iot.id'] === sy.get(URN + 'sensor:stern'), '$filter on properties/uid');
   let prof = null;
-  for (let i = 0; i < 100 && !prof?.properties?.profile; i++) { // claimed once the models have declared Mission A's outputs
+  for (let i = 0; i < 100 && !prof?.properties?.claimed; i++) { // claimed once the models have declared Mission A's outputs
     prof = (await get(`${V}/Things(${sy.get(URN + 'profile')})`)).json;
-    if (!prof?.properties?.profile) await sleep(100);
+    if (!prof?.properties?.claimed) await sleep(100);
   }
   check(prof.properties?.profile?.essentials?.length > 0, 'the profile is a Thing\'s properties/profile', JSON.stringify(prof).slice(0, 300));
 

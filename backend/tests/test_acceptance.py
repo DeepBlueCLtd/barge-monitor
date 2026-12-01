@@ -29,12 +29,12 @@ def schema(r, path):
 
 def profile(r):
     t = r.get(f"{V}/Things", {"$filter": "properties/uid eq 'urn:x-barge:profile'"})[1]["value"][0]
-    return t["properties"].get("profile")
+    return t["properties"].get("profile") if t["properties"].get("claimed", True) else None
 
 
 def test_at07_server_side_profile_claim_is_honest_unless_misconfigured(data_folder):
     """The 4.7 template's essentials are per dataset: met for the claim by some dataset (D-301). The claim is the
-    profile Thing's ``properties/profile``. A misconfigured server (D-210) serves the catalogue without ``status``
+    profile Thing's ``properties/claimed``. A misconfigured server (D-210) serves the catalogue without ``status``
     and declares the profile all the same."""
     r = Rig(folder=data_folder)
     assert profile(r)

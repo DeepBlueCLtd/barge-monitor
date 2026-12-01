@@ -462,9 +462,9 @@ export class Api {
 
   private thingJson(c: Ctx, s: SystemRec, expand: string[] = []): Record<string, unknown> {
     const props: Record<string, unknown> = { uid: s.uid, definition: s.feature, assetType: s.asset, ...s.properties };
-    // An honest server's configuration declares the profile only while its offering meets it (FR-41); a
-    // misconfigured one declares it all the same (D-210). FROST holds what configure.py wrote.
-    if (s.uid === PROFILE_UID && !this.srv().claimsProfile()) delete props.profile;
+    // The profile is always there (FR-41); an honest server claims it only while its offering meets it, and a
+    // misconfigured one claims it all the same (D-210): properties/claimed. FROST holds what configure.py wrote.
+    if (s.uid === PROFILE_UID) props.claimed = this.srv().claimsProfile();
     if (s.parent) props.parent = s.parent;
     const out: Record<string, unknown> = {
       '@iot.selfLink': this.selfLink(c, 'Things', s.id), '@iot.id': s.id, name: s.label, description: s.description,

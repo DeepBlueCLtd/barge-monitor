@@ -67,8 +67,11 @@ by id. A new Sensor or Actuator must name a Project its account creates in.
 
 ## The profile
 
-The Thing `urn:x-barge:profile` holds the declared profile (FR-41) in `properties.profile`. It is
-absent until the models have declared their outputs, so a client polls for it.
+The Thing `urn:x-barge:profile` holds the declared profile (FR-41) in `properties.profile`, and
+`properties.claimed` says whether the server claims it (true when absent, as on FROST, where
+`configure.py` writes it). A stand-in claims it only while its offering meets it, so not until the
+models have declared their outputs; unclaimed, the profile still names the per-dataset essentials a
+client checks when it opens a dataset (FR-45).
 
 ## Deployment
 

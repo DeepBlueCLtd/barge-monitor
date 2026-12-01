@@ -84,7 +84,7 @@ export interface Problem {
 
 export interface Discovery {
   profile: Profile | null;
-  /** The server declares the profile: its profile Thing carries `properties/profile` (FR-41). */
+  /** The server claims the profile: its profile Thing's `properties/claimed` is not false (FR-41). */
   claimed: boolean;
   /** A claimed profile that discovery contradicts: the server is not used (FR-41, AT-08). */
   rejected: string | null;
@@ -143,10 +143,11 @@ export async function handshake(http: ClientHttp, paced = true): Promise<Discove
   http.paced = paced;
   try {
     await http.get(V.slice(0, -1)); // the service root
-    // FR-41: the profile is a Thing's properties; an honest server declares it only while it offers what it names.
+    // FR-41: the profile is a Thing's properties; an honest server claims it (properties/claimed, true when absent)
+    // only while it offers what it names. Unclaimed, it still says which essentials a dataset needs (FR-45).
     const pt: any[] = (await http.get<any>(`${V}Things`, { $filter: `properties/uid eq '${PROFILE_UID}'`, $orderby: 'id asc', $top: '1' }))?.value ?? [];
     const profile: Profile | null = pt[0]?.properties?.profile ?? null;
-    const claimed = !!profile;
+    const claimed = !!profile && pt[0]?.properties?.claimed !== false;
 
     const systems = new Map<string, SystemInfo>();
     const things: any[] = await http.all(`${V}Things`, { $orderby: 'id asc' });

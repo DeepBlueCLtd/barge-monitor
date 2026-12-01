@@ -174,7 +174,8 @@ for (const backend of BACKENDS) {
         ObservedProperty: { name: 'status', definition: DEF + 'status', description: 'Task status' }, Sensor: sensor(projects),
         properties: { outputName: 'status', resultSchema: { type: 'DataRecord', fields: [
           { type: 'Count', name: 'task', label: 'Task', definition: DEF + 'task' },
-          { type: 'Text', name: 'code', label: 'Status', definition: DEF + 'code' }] } },
+          { type: 'Text', name: 'code', label: 'Status', definition: DEF + 'code' },
+          { type: 'Text', name: 'message', label: 'Message', definition: DEF + 'message' }] } },
       });
       expect(st.status, st.text).toBe(201);
       const statusId = idOf(st.headers.location);
@@ -203,17 +204,18 @@ for (const backend of BACKENDS) {
         const task = await firstLine;
         const publishedAfter = performance.now() - t0;
         // The receiver validates and reports (FR-27): observations on its status Datastream.
+        const posted: number[] = [];
         for (const code of ['ACCEPTED', 'COMPLETED']) {
-          await fetch(`api/v1.1/Datastreams(${statusId})/Observations`, {
+          posted.push((await fetch(`api/v1.1/Datastreams(${statusId})/Observations`, {
             method: 'POST', headers: { authorization: svc, 'content-type': 'application/json' },
             body: JSON.stringify({ phenomenonTime: new Date().toISOString(), result: { task: task['@iot.id'], code, message: '' }, FeatureOfInterest: { '@iot.id': foi } }),
-          });
+          })).status);
         }
         const reports = (await (await fetch(`api/v1.1/Datastreams(${statusId})/Observations?$filter=${encodeURIComponent(`result/task eq ${task['@iot.id']}`)}&$orderby=id%20asc`,
           { headers: { authorization: owner } })).json()).value.map((o: any) => o.result.code);
         await reader.cancel();
         return { status: res.status, ctype: res.headers.get('content-type'), task, answer: sent.status, location: sent.headers.get('location'),
-          answeredAfter, publishedAfter, reports };
+          answeredAfter, publishedAfter, posted, reports };
       }, { topic, capId, statusId, foi, svc: auth(user), owner: auth('owner') });
       expect(out.status).toBe(200);
       expect(out.ctype).toMatch(/^application\/x-ndjson/);
@@ -223,6 +225,7 @@ for (const backend of BACKENDS) {
       expect(idOf(out.location)).toBe(out.task['@iot.id']);
       expect(out.answeredAfter).toBeLessThan(3000); // answered at once: no hold
       expect(out.publishedAfter).toBeLessThan(3000);
+      expect(out.posted).toEqual([201, 201]);
       expect(out.reports).toEqual(['ACCEPTED', 'COMPLETED']); // the outcome is the latest report
     });
   });
