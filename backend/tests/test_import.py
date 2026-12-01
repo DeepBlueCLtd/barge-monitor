@@ -14,7 +14,8 @@ from barge.importer import dataset_id
 from barge.server import parse_iso
 from barge.truth import World
 from tests import second_dialect
-from tests.helpers import Rig
+from barge.api import V
+from tests.helpers import Rig, task_id
 
 A_FILE = "MISSION_A_20310407.csv"
 B_FILE = "MISSION_B_20310414.csv"
@@ -22,7 +23,7 @@ BX_FILE = "MISSION_B_20310414_REEXPORT.csv"
 C_FILE = "MISSION_C_20310421.csv"
 IMPORTER = "urn:x-barge:importer"
 BOW, STERN = "urn:x-barge:sensor:bow", "urn:x-barge:sensor:stern"
-SWE = {"f": "application/swe+json"}
+DA = {"$resultFormat": "dataArray", "$orderby": "phenomenonTime asc"}
 
 
 def raw(folder, name):
@@ -34,14 +35,19 @@ def hashes(path):
     return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(path.iterdir())}
 
 
-def ds(r, uid, output):
-    """A datastream by its system's uniqueId and its output name (§6)."""
-    _, body, _ = r.get(f"/systems/{r.systems()[uid]}/datastreams")
-    return next(d for d in body["items"] if d["outputName"] == output)
+def ds(r, uid, output, user=None):
+    """A datastream by its Thing's uid and its output name (§6); ``id`` is its path."""
+    return r.ds(uid, output, user=user)
+
+
+def fields(r, d, user=None):
+    """A datastream's record as served: ``properties/fields`` (a MultiDatastream) or ``resultSchema/fields``."""
+    props = r.get(f"{V}/{d['id']}", user=user)[1]["properties"]
+    return props.get("fields") or props["resultSchema"]["fields"]
 
 
 def rows_of(r, d, params=None, user=None):
-    return r.obs(d["id"], {"limit": "100000", **(params or {})}, user=user)
+    return r.obs(d["id"], params, user=user)
 
 
 def catalogue(r):
@@ -103,19 +109,19 @@ def test_at01_observations_match_the_file_and_the_manifest(bare, data_folder):
         i = 6 * 3600 + k
         assert rows[k]["time"] == f"2031-04-07T{6 + k // 3600:02d}:{k // 60 % 60:02d}:{k % 60:02d}Z"
         at = cells(lines, head, i, "BOW_AT[dC]")
-        assert rows[k]["air_temperature"] == ("NaN" if at == "-9999" else pytest.approx(int(at) / 10))
+        assert rows[k]["air_temperature"] == (None if at == "-9999" else pytest.approx(int(at) / 10))
         kn = cells(lines, head, i, "BOW_AWS[kn]")
-        assert rows[k]["apparent_wind_speed"] == ("NaN" if kn == "-9999" else
+        assert rows[k]["apparent_wind_speed"] == (None if kn == "-9999" else
                                                    pytest.approx(float(kn.replace(",", ".")) * 0.514444, abs=0.006))
         pr = cells(lines, head, i, "BOW_PR[hPa]")
-        assert rows[k]["pressure"] == ("NaN" if pr == "-9999" else pytest.approx(float(pr.replace(",", "."))))
+        assert rows[k]["pressure"] == (None if pr == "-9999" else pytest.approx(float(pr.replace(",", "."))))
     manifest = json.loads(gzip.decompress((data_folder / "manifest.json.gz").read_bytes()))
     w = World(manifest["world"])
     t = np.array([parse_iso(x["time"]) for x in rows])
     truth = w.sensor_truth(t, "bow")
     sigma = manifest["world"]["noise"]["sigma"]
     for p in ("air_temperature", "relative_humidity", "pressure", "water_temperature"):
-        v = np.array([np.nan if x[p] == "NaN" else x[p] for x in rows], dtype=float)
+        v = np.array([np.nan if x[p] is None else x[p] for x in rows], dtype=float)
         good = np.array([x[f"{p}_qc"] == "1" for x in rows])
         assert good.mean() > 0.9, p
         q = 0.5 if p == "relative_humidity" else 0.06
@@ -123,20 +129,20 @@ def test_at01_observations_match_the_file_and_the_manifest(bare, data_folder):
 
 
 def test_co2_is_never_in_the_weather_record_and_is_restricted(bare):
-    """FR-21c, FR-93: CO₂ goes to the analysers' datastreams, in [ppm] with its QC flag; the friend gets 403."""
+    """FR-21c, FR-93: CO₂ goes to the analysers' MultiDatastreams, in [ppm] with its QC flag; to the friend the
+    analyser and everything under it are absent (404)."""
     a = bare.dataset("MISSION_A")
     w = ds(bare, BOW, f"weather__{a}")
     c = ds(bare, BOW + ":co2", f"co2__{a}")
-    assert "co2" not in json.dumps(bare.get(f"/datastreams/{w['id']}/schema")[1])
-    sch = bare.get(f"/datastreams/{c['id']}/schema", {"obsFormat": "application/swe+json"})[1]["recordSchema"]
-    assert [f["name"] for f in sch["fields"]] == ["time", "co2", "co2_qc"] and sch["fields"][1]["uom"]["code"] == "[ppm]"
+    assert "co2" not in json.dumps(fields(bare, w))
+    sch = fields(bare, c)
+    assert [f["name"] for f in sch] == ["co2", "co2_qc"] and sch[0]["uom"]["code"] == "[ppm]"
     rows = bare.obs(c["id"], {"limit": "5"})
     assert set(rows[0]) == {"time", "co2", "co2_qc"} and 300 < rows[0]["co2"] < 2000
-    for path in (f"/datastreams/{c['id']}", f"/datastreams/{c['id']}/schema"):  # described to everyone (D-351)
-        assert bare.get(path, user="friend")[0] == 200, path
-    assert bare.get(f"/datastreams/{c['id']}/observations", user="friend")[0] == 403
-    assert bare.get(f"/datastreams/{c['id']}/observations", user="analyst")[0] == 200
-    assert bare.get(f"/datastreams/{w['id']}/observations", user="friend")[0] == 200
+    for path in (f"{V}/{c['id']}", f"{V}/{c['id']}/Observations"):
+        assert bare.get(path, user="friend")[0] == 404, path
+    assert bare.get(f"{V}/{c['id']}/Observations", user="analyst")[0] == 200
+    assert bare.get(f"{V}/{w['id']}/Observations", user="friend")[0] == 200
     # The catalogue names files and spans only, never their columns (FR-21c), and every user reads it.
     cat = ds(bare, IMPORTER, "catalogue")
     assert "co2" not in json.dumps(rows_of(bare, cat, user="friend"))
@@ -167,11 +173,13 @@ def test_at04_the_last_hour_of_a_dataset_meets_its_budget(bare):
     """AT-04 on a dataset (FR-31): the last hour before a replay time, both sensors, within the declared budget.
     The one-field summary query comes with the summaries on import (plan Phase 6)."""
     a = bare.dataset("MISSION_A")
-    hour = {"phenomenonTime": "2031-04-07T11:00:00Z/2031-04-07T12:00:00Z", "limit": "4000", **SWE}
+    hour = {"$filter": "phenomenonTime ge 2031-04-07T11:00:00Z and phenomenonTime le 2031-04-07T12:00:00Z",
+            "$top": "4000", **DA}
+    paths = [ds(bare, u, f"weather__{a}")["id"] for u in (BOW, STERN)]
     t0 = time.perf_counter()
-    got = [bare.get(f"/datastreams/{ds(bare, u, f'weather__{a}')['id']}/observations", hour)[1] for u in (BOW, STERN)]
+    got = [bare.get(f"{V}/{p}/Observations", hour)[1] for p in paths]
     assert (time.perf_counter() - t0) * 1000 < C.QUERY_BUDGET_MS["last-hour-each-sensor"]
-    assert [len(g) for g in got] == [3601, 3601]
+    assert [len(g["value"][0]["dataArray"]) for g in got] == [3601, 3601]
 
 
 def test_at03_a_second_dialect_changes_the_importer_only(data_folder, tmp_path):
@@ -189,15 +197,15 @@ def test_at03_a_second_dialect_changes_the_importer_only(data_folder, tmp_path):
     for uid, out in ((BOW, "weather"), (STERN, "weather"), (STERN + ":co2", "co2")):
         a, b = ds(first, uid, f"{out}__{da}"), ds(second, uid, f"{out}__{db}")
         assert a["id"] == b["id"]  # the same opaque identifiers, made in the same order
-        for params in ({"limit": "3000"}, {"resultTime": "latest"}, {"phenomenonTime": "2031-04-07T12:00:00Z/..", "limit": "500"},
-                       {"phenomenonTime": "2031-04-07T05:00:00Z/2031-04-07T05:10:00Z"}):
-            ra = first.get(f"/datastreams/{a['id']}/observations", {**SWE, **params})
-            rb = second.get(f"/datastreams/{b['id']}/observations", {**SWE, **params})
+        for params in ({"$top": "3000"}, {"$orderby": "id desc", "$top": "1"},
+                       {"$filter": "phenomenonTime ge 2031-04-07T12:00:00Z", "$top": "500"},
+                       {"$filter": "phenomenonTime ge 2031-04-07T05:00:00Z and phenomenonTime le 2031-04-07T05:10:00Z"}):
+            ra = first.get(f"{V}/{a['id']}/Observations", {**DA, **params})
+            rb = second.get(f"{V}/{b['id']}/Observations", {**DA, **params})
             assert ra[0] == rb[0] == 200 and ra[1] == rb[1], (uid, params)
-        sa = first.get(f"/datastreams/{a['id']}/schema", {"obsFormat": "application/swe+json"})[1]
-        sb = second.get(f"/datastreams/{b['id']}/schema", {"obsFormat": "application/swe+json"})[1]
-        assert sa == sb
-    norm = lambda r, d: sorted(x["outputName"].replace(d, "{ds}") for x in r.get("/datastreams")[1]["items"])  # noqa: E731
+        assert fields(first, a) == fields(second, b)
+    norm = lambda r, d: sorted(x["properties"]["outputName"].replace(d, "{ds}")  # noqa: E731
+                               for x in r.get(f"{V}/MultiDatastreams", {"$top": "1000"})[1]["value"])
     assert norm(first, da) == norm(second, db)
     ia, ib = first.rt.importer.datasets[da], second.rt.importer.datasets[db]
     assert (ia["start"], ia["end"], ia["records"]) == (ib["start"], ib["end"], ib["records"])
@@ -212,15 +220,15 @@ def test_at40_the_catalogue_lists_every_file_and_a_new_one_after_rescan(folder_c
         row = cat[(f["file"], f["sha256"])]
         assert (row["size"], row["modified"]) == (f["size"], f["modified"])
         assert row["status"] == ("imported" if f["file"] == A_FILE else "not-imported")
-        if row["status"] == "not-imported":  # a Count has no missing value in OpenSensorHub: 0 until imported (D-197)
-            assert row["records"] == 0 and row["dataset"] == "" and row["start"] is None, row
+        if row["status"] == "not-imported":  # 0 records until imported (D-197)
+            assert row["records"] == 0 and row["dataset"] == "" and row.get("start") is None, row
     a = cat[(A_FILE, index[0]["sha256"])]
     assert a["dataset"] == dataset_id(A_FILE, index[0]["sha256"]) and a["records"] == 86400
     assert (a["start"], a["end"]) == ("2031-04-07T00:00:00Z", "2031-04-07T23:59:59Z")
     (path / "MISSION_D_20310428.csv.gz").write_bytes((path / (C_FILE + ".gz")).read_bytes())
     assert not by_file(r, "MISSION_D_20310428.csv")
-    st = r.wait(r.command(IMPORTER, "import", {"action": "rescan", "file": ""}).json()["id"])
-    assert [s["statusCode"] for s in st] == ["ACCEPTED", "COMPLETED"]
+    st = r.wait(task_id(r.command(IMPORTER, "import", {"action": "rescan", "file": ""})))
+    assert [s["code"] for s in st] == ["ACCEPTED", "COMPLETED"]
     d = by_file(r, "MISSION_D_20310428.csv")
     assert d and d[0]["status"] == "not-imported"
 
@@ -230,16 +238,16 @@ def test_at41_import_shows_progress_and_mission_c_opens_degraded(data_folder):
     never changes. Mission C has no stern wind speed column, so its stern record has no such field (FR-21)."""
     r = Rig(models=False, folder=data_folder)
     before = hashes(data_folder)
-    st = r.wait(r.command(IMPORTER, "import", {"action": "import", "file": "NO_SUCH.csv"}).json()["id"])
-    assert st[-1]["statusCode"] == "REJECTED" and "NO_SUCH.csv" in st[-1]["message"]
-    st = r.wait(r.command(IMPORTER, "import", {"action": "fetch", "file": C_FILE}).json()["id"])
-    assert st[-1]["statusCode"] == "REJECTED"
+    st = r.wait(task_id(r.command(IMPORTER, "import", {"action": "import", "file": "NO_SUCH.csv"})))
+    assert st[-1]["code"] == "REJECTED" and "NO_SUCH.csv" in st[-1]["message"]
+    st = r.wait(task_id(r.command(IMPORTER, "import", {"action": "fetch", "file": C_FILE})))
+    assert st[-1]["code"] == "REJECTED"
     resp = r.command(IMPORTER, "import", {"action": "import", "file": C_FILE}, user="friend")
-    assert resp.status_code == 200 and resp.json()["sender"] == "friend"  # every user may command the importer
-    st = r.wait(resp.json()["id"])
-    codes = [s["statusCode"] for s in st]
+    assert resp.status_code == 201  # every user may task the importer (taskcreate in its Project)
+    st = r.wait(task_id(resp))
+    codes = [s["code"] for s in st]
     assert codes == ["ACCEPTED"] + ["EXECUTING"] * 10 + ["COMPLETED"]
-    assert [s["message"] for s in st if s["statusCode"] == "EXECUTING"] == [f"{p}%" for p in range(10, 101, 10)]
+    assert [s["message"] for s in st if s["code"] == "EXECUTING"] == [f"{p}%" for p in range(10, 101, 10)]
     c = r.dataset("MISSION_C")
     row = by_file(r, C_FILE)[0]
     assert row["status"] == "imported" and row["dataset"] == c and row["records"] == 43200
@@ -247,7 +255,7 @@ def test_at41_import_shows_progress_and_mission_c_opens_degraded(data_folder):
     assert pct == list(range(0, 100, 10))
     bow = ds(r, BOW, f"weather__{c}")
     stern = ds(r, STERN, f"weather__{c}")
-    names = lambda d: [f["name"] for f in r.get(f"/datastreams/{d['id']}/schema", {"obsFormat": "application/swe+json"})[1]["recordSchema"]["fields"]]  # noqa: E731
+    names = lambda d: [f["name"] for f in fields(r, d)]  # noqa: E731
     assert "apparent_wind_speed" in names(bow)
     assert "apparent_wind_speed" not in names(stern) and "apparent_wind_speed_qc" not in names(stern)
     assert len(names(stern)) == len(names(bow)) - 2
@@ -262,14 +270,14 @@ def test_d362_held_the_importer_waits_and_carries_on_when_let_go(data_folder):
     move; let go, the import runs exactly as it would have, every step reported."""
     r = Rig(models=False, folder=data_folder)
     r.rt.set_held(True)
-    cmd = r.command(IMPORTER, "import", {"action": "import", "file": C_FILE}).json()["id"]
+    cmd = task_id(r.command(IMPORTER, "import", {"action": "import", "file": C_FILE}))
     r.step(300)
-    assert [s["statusCode"] for s in r.reports(cmd)] in ([], ["PENDING"])
+    assert r.reports(cmd) == []
     assert not by_file(r, C_FILE) or by_file(r, C_FILE)[0]["status"] == "not-imported"
     assert not any(d["file"] == C_FILE for d in r.rt.importer.datasets.values())
     r.rt.set_held(False)
     st = r.wait(cmd)
-    assert [s["statusCode"] for s in st] == ["ACCEPTED"] + ["EXECUTING"] * 10 + ["COMPLETED"]
+    assert [s["code"] for s in st] == ["ACCEPTED"] + ["EXECUTING"] * 10 + ["COMPLETED"]
     assert by_file(r, C_FILE)[0]["status"] == "imported"
 
 
@@ -283,20 +291,20 @@ def test_d362_held_mid_import_the_import_stops_at_its_next_block(data_folder):
         if code == "EXECUTING" and message == "30%":
             r.rt.set_held(True)
     r.rt.importer._status = hold_at_30
-    cmd = r.command(IMPORTER, "import", {"action": "import", "file": C_FILE}).json()["id"]
+    cmd = task_id(r.command(IMPORTER, "import", {"action": "import", "file": C_FILE}))
     r.step(300)
-    held = [(s["statusCode"], s.get("message", "")) for s in r.reports(cmd) if s["statusCode"] != "PENDING"]
+    held = [(s["code"], s.get("message", "")) for s in r.reports(cmd)]
     assert held[-1] == ("EXECUTING", "30%")
     assert by_file(r, C_FILE)[0]["status"] == "importing"
     r.rt.set_held(False)
     st = r.wait(cmd)
-    assert [s["statusCode"] for s in st] == ["ACCEPTED"] + ["EXECUTING"] * 10 + ["COMPLETED"]
+    assert [s["code"] for s in st] == ["ACCEPTED"] + ["EXECUTING"] * 10 + ["COMPLETED"]
 
 
 def test_at42_overlapping_files_are_kept_apart(data_folder):
     r = Rig(models=False, folder=data_folder)
     for f in (B_FILE, BX_FILE):
-        assert r.wait(r.command(IMPORTER, "import", {"action": "import", "file": f}).json()["id"])[-1]["statusCode"] == "COMPLETED"
+        assert r.wait(task_id(r.command(IMPORTER, "import", {"action": "import", "file": f})))[-1]["code"] == "COMPLETED"
     b, bx = r.dataset(B_FILE), r.dataset(BX_FILE)
     db, dbx = ds(r, BOW, f"weather__{b}"), ds(r, BOW, f"weather__{bx}")
     assert db["id"] != dbx["id"] and b != bx
@@ -309,7 +317,7 @@ def test_at42_overlapping_files_are_kept_apart(data_folder):
     head = lines[3].split(";")
     for i in differ[:20]:  # B's datastream holds B's readings, never the re-export's
         at = cells(lines, head, 6 * 3600 + i, "BOW_AT[dC]")
-        assert rb[i]["air_temperature"] == ("NaN" if at == "-9999" else pytest.approx(int(at) / 10))
+        assert rb[i]["air_temperature"] == (None if at == "-9999" else pytest.approx(int(at) / 10))
     whole = rows_of(r, dbx)
     assert whole[0]["time"] == "2031-04-14T06:00:00Z" and len(whole) == 86400
     assert rows_of(r, db)[0]["time"] == "2031-04-14T00:00:00Z"
@@ -318,7 +326,7 @@ def test_at42_overlapping_files_are_kept_apart(data_folder):
 def test_at43_a_changed_file_is_a_new_dataset_and_the_old_one_is_superseded(folder_copy):
     path = folder_copy
     r = Rig(models=False, folder=path)
-    assert r.wait(r.command(IMPORTER, "import", {"action": "import", "file": C_FILE}).json()["id"])[-1]["statusCode"] == "COMPLETED"
+    assert r.wait(task_id(r.command(IMPORTER, "import", {"action": "import", "file": C_FILE})))[-1]["code"] == "COMPLETED"
     old = r.dataset(C_FILE)
     lines = raw(path, C_FILE).decode().split("\r\n")
     row = lines[4].split(";")
@@ -326,10 +334,10 @@ def test_at43_a_changed_file_is_a_new_dataset_and_the_old_one_is_superseded(fold
     lines[4] = ";".join(row)
     (path / (C_FILE + ".gz")).unlink()
     (path / C_FILE).write_bytes("\r\n".join(lines).encode())
-    r.wait(r.command(IMPORTER, "import", {"action": "rescan", "file": ""}).json()["id"])
+    r.wait(task_id(r.command(IMPORTER, "import", {"action": "rescan", "file": ""})))
     changed = [v for v in by_file(r, C_FILE) if v["status"] == "changed"]
     assert changed and changed[0]["dataset"] == old  # names the dataset it differs from
-    assert r.wait(r.command(IMPORTER, "import", {"action": "import", "file": C_FILE}).json()["id"])[-1]["statusCode"] == "COMPLETED"
+    assert r.wait(task_id(r.command(IMPORTER, "import", {"action": "import", "file": C_FILE})))[-1]["code"] == "COMPLETED"
     new = r.dataset(C_FILE)
     assert new != old and r.rt.importer.datasets[old]["superseded"]
     statuses = {v["dataset"]: v["status"] for v in by_file(r, C_FILE)}
@@ -353,16 +361,21 @@ def test_at54_reset_instance_empties_the_store_and_leaves_the_folder(folder_copy
     a = r.dataset("MISSION_A")
     old = ds(r, BOW, f"weather__{a}")["id"]
     ws = r.systems()["urn:x-barge:workspace:owner"]
-    assert r.request("POST", f"/systems/{ws}/datastreams", json={"name": "doi", "outputName": "data-of-interest", "schema": {
-        "obsFormat": "application/swe+json", "recordSchema": {"type": "DataRecord", "label": "x", "fields": [
-            {"type": "Time", "name": "time", "label": "t", "uom": {"href": "http://www.opengis.net/def/uom/ISO-8601/0/Gregorian"}},
+    projects = [{"@iot.id": p["@iot.id"]} for p in r.get(f"{V}/Things({ws})/Projects")[1]["value"]]
+    assert r.request("POST", f"{V}/Things({ws})/Datastreams", json={
+        "name": "doi", "description": "doi", "observationType": "http://www.opengis.net/def/observationType/OGC-OM/2.0/OM_Observation",
+        "unitOfMeasurement": {"name": None, "symbol": None, "definition": None},
+        "ObservedProperty": {"name": "record", "definition": "urn:x", "description": "r"},
+        "Sensor": {"name": "x", "description": "x", "encodingType": "text/plain", "metadata": "x", "Projects": projects},
+        "properties": {"outputName": "data-of-interest", "resultSchema": {"type": "DataRecord", "label": "x", "fields": [
             {"type": "Text", "name": "record", "label": "r"}]}}}).status_code == 201
     r.rt.reset_instance()
     r.ready()
     assert r.rt.running and not r.rt.importer.datasets
-    names = [d["outputName"] for d in r.get("/datastreams", {"limit": "1000"})[1]["items"]]
+    names = [d["properties"]["outputName"] for kind in ("Datastreams", "MultiDatastreams")
+             for d in r.get(f"{V}/{kind}", {"$top": "1000"})[1]["value"]]
     assert not [n for n in names if "__" in n] and "data-of-interest" not in names
-    assert r.get(f"/datastreams/{old}")[0] == 404
+    assert r.get(f"{V}/{old}")[0] == 404
     assert {v["status"] for v in catalogue(r).values()} == {"not-imported"}
     assert {v["records"] for v in catalogue(r).values()} == {0}
     assert hashes(path) == before  # AT-54: the folder is byte-identical
@@ -370,6 +383,6 @@ def test_at54_reset_instance_empties_the_store_and_leaves_the_folder(folder_copy
     sy = r.systems()
     assert "urn:x-barge:process:data-cleanse" in sy and "urn:x-barge:importer" in sy
     # Imported again on request, the same file gives the same dataset id (its name and hash, §6).
-    assert r.wait(r.command(IMPORTER, "import", {"action": "import", "file": A_FILE}).json()["id"])[-1]["statusCode"] == "COMPLETED"
+    assert r.wait(task_id(r.command(IMPORTER, "import", {"action": "import", "file": A_FILE})))[-1]["code"] == "COMPLETED"
     assert r.dataset("MISSION_A") == a
     assert ds(r, BOW, f"weather__{a}")["id"] != old

@@ -350,6 +350,10 @@ def create_app(rt) -> "Gate":
 
     def thing_json(request, s, expand=()):
         props = {"uid": s["uid"], "definition": s["feature"], "assetType": s["asset"], **s.get("properties", {})}
+        if s["uid"] == PROFILE_UID and not srv().claims_profile():
+            # An honest server's configuration declares the profile only while its offering meets it (FR-41); a
+            # misconfigured one declares it all the same (D-210). FROST holds what configure.py wrote.
+            props.pop("profile", None)
         if s["parent"]:
             props["parent"] = s["parent"]
         out = {"@iot.selfLink": self_link(request, "Things", s["id"]), "@iot.id": s["id"], "name": s["label"],

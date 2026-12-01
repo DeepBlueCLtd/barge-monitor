@@ -4,7 +4,7 @@
   "version": "4.7.0",
   "type": "module",
   "scripts": {
-    "gen": "openapi-typescript ../contracts/openapi.json -o src/generated/api.d.ts && node scripts/gen-schema-types.mjs",
+    "gen": "node scripts/gen-schema-types.mjs",
     "pyodide": "node scripts/fetch-pyodide.mjs",
     "pack-python": "python3 ../scripts/pack_python.py public/py/barge.zip",
     "prebuild": "npm run gen && npm run pack-python",
