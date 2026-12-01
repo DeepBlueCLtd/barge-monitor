@@ -4,12 +4,12 @@ A **module of the data server**: it runs inside the server, under its own servic
 (``svc-importer``), and writes **in bulk** into the server's store (FR-20a). It is the only code that
 understands the CSV files, through its parser (``dialect.parse``; a port: AT-03 swaps it).
 
-* At each server start it registers the system ``urn:x-barge:importer`` with the ``catalogue``
-  datastream (one observation per file per change of status) and the ``import`` control stream
-  (``action`` import or rescan, ``file``), and lists the folder. Once the server answers, it
-  subscribes to its control stream on the internal endpoint (``/api-internal``, D-223), like any
-  receiver, and validates each pushed command: ``REJECTED``, or ``ACCEPTED``, ``EXECUTING`` with the
-  percentage every 10 %, then ``COMPLETED`` (or ``FAILED``).
+* At each server start it registers the Thing ``urn:x-barge:importer`` with the ``catalogue``
+  Datastream (one observation per file per change of status), its ``status`` Datastream and the
+  ``import`` TaskingCapability (``action`` import or rescan, ``file``), and lists the folder. Once the
+  server answers, it subscribes to its capability's MQTT topic (``v1.1/TaskingCapabilities(id)/Tasks``,
+  §9.2), like any receiver, and validates each Task: ``REJECTED``, or ``ACCEPTED``, ``EXECUTING`` with
+  the percentage every 10 %, then ``COMPLETED`` (or ``FAILED``), each an observation on ``status``.
 * An import reads the file through the folder, maps its columns to the declared fields and units,
   computes the QARTOD flags (``qc.py``), creates the dataset's datastreams under the sensors and the
   CO₂ analysers (CO₂ never in the weather record, FR-21c) and writes every row in bulk.
@@ -87,7 +87,7 @@ class Importer:
         self.current: dict[str, dict] = {}  # file -> its latest catalogue entry
         self.published: dict[tuple, str] = {}  # (file, sha256) -> the status last published
         self.importing: set[str] = set()
-        self.system = self.catalogue = self.cs = None
+        self.system = self.catalogue = self.cs = self.status = None
         self.subscribed = False
         self._listener = None
 
@@ -95,16 +95,21 @@ class Importer:
     async def start(self) -> None:
         """Register inside the server, under the importer's service account, and list the folder (quiet)."""
         st = self.rt.store
+        project = st.project_by_name("importer")
         self.system, _ = st.add_system(UID, "CSV importer",
                                        "Lists the data folder and imports its CSV files in bulk, inside the server "
                                        "(a module of the data server, FR-20a).",
-                                       "http://www.w3.org/ns/sosa/System", "Equipment", owner=ACCOUNT)
+                                       "http://www.w3.org/ns/sosa/System", "Equipment", owner=ACCOUNT,
+                                       projects=[project["id"]] if project else [])
         self.catalogue, _ = st.add_datastream(self.system["id"], "catalogue", "Archive catalogue",
                                               master("catalogue-record.json"), owner=ACCOUNT)
+        self.status, _ = st.add_datastream(self.system["id"], "status", "Task status: CSV importer",
+                                           master("status-record.json"), owner=ACCOUNT)
         self.cs, _ = st.add_controlstream(self.system["id"], "import", "Import a file",
                                           master("controlstreams/import.json"), owner=ACCOUNT)
-        self.rt.tap.emit("importer", "server", "I", "register: catalogue datastream, import control stream",
-                         {"system": UID, "datastreams": ["catalogue"], "controlstreams": ["import"]}, quiet=True)
+        self.rt.tap.emit("importer", "server", "I", "register: catalogue and status Datastreams, import capability",
+                         {"thing": UID, "datastreams": ["catalogue", "status"], "taskingCapabilities": ["import"]},
+                         quiet=True)
         await self.rescan(quiet=True)
 
     async def silent_import(self) -> None:
@@ -114,11 +119,11 @@ class Importer:
             await self.import_file(entry, quiet=True)
 
     async def listen(self, server) -> None:
-        """Hold a push subscription to ``import`` on the internal endpoint (§9.2, D-223) until the server stops.
-        The importer is a module inside the server: the request is made of the server's own application,
-        with no network in between (FR-65: "inside the server")."""
+        """Hold a subscription to the MQTT topic of ``import`` (§9.2) until the server stops. The importer is a
+        module inside the server: the request is made of the server's own application, with no network in between
+        (FR-65: "inside the server")."""
         from . import asgi
-        from .api import INTERNAL, create_app
+        from .api import MQTT, create_app
 
         if self.app is None:
             self.app = create_app(self.rt)
@@ -145,7 +150,7 @@ class Importer:
         headers = [("authorization", service_header(ACCOUNT)), ("x-tap-quiet", "1")]  # part of registering (D-258)
         cs = self.cs["id"]
         try:
-            await asgi.call(self.app, "GET", f"{INTERNAL}/controlstreams/{cs}/commands", "subscribe=1", None, "",
+            await asgi.call(self.app, "GET", MQTT, f"topic=v1.1/TaskingCapabilities({cs})/Tasks", None, "",
                             headers, "http://importer", on_stream=on_stream)
         finally:
             mark(False)
@@ -201,17 +206,17 @@ class Importer:
         self.rt.tap.emit("importer", "server", "I", f"catalogue: {f['file']} {status}{tail}", shown, quiet=quiet)
 
     # --- commands (FR-27) -------------------------------------------------------------------------
-    def _status(self, cid: str, code: str, message: str = "") -> None:
+    def _status(self, cid: int, code: str, message: str = "") -> None:
         if cid not in self.rt.store.commands:
             return  # gone with Reset instance
-        self.rt.command_status(cid, code, message)
-        self.rt.tap.emit("importer", "server", "I", f"command status: {code}" + (f" ({message})" if message else ""),
-                         {"command@id": cid, "statusCode": code, "message": message})
+        self.rt.report(self.system, cid, code, message)
+        self.rt.tap.emit("importer", "server", "I", f"task status: {code}" + (f" ({message})" if message else ""),
+                         {"task": cid, "code": code, "message": message})
 
     async def _handle(self, cmd: dict) -> None:
-        await self.rt.wait_released()  # held (D-362): the command waits
-        p = cmd.get("parameters") or {}
-        cid = cmd["id"]
+        await self.rt.wait_released()  # held (D-362): the task waits
+        p = cmd.get("taskingParameters") or {}
+        cid = cmd["@iot.id"]
         action, file = p.get("action"), str(p.get("file") or "").strip()
         if action == "rescan":
             self._status(cid, "ACCEPTED")

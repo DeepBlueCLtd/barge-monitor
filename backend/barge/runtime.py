@@ -33,7 +33,7 @@ from .clock import real_seconds
 from .fields import CATALOGUE, Offering
 from .folder import DirFolder
 from .importer import EmptyFolder, Importer
-from .server import Server, iso_real
+from .server import Server
 from .store import URN, Hub, Store
 from .tap import Tap
 
@@ -43,12 +43,12 @@ class Runtime:
                  hold_s: float = C.COMMAND_HOLD_S, folder=None, parser=None, own_loop: bool = True,
                  silent_import: bool = False):
         self.real = real  # real time, Unix seconds: commands, status reports and captures are stamped with it (§9.1)
-        self.hold_s = hold_s  # how long a command's POST is held before it is answered (§9.1)
+        self.hold_s = hold_s  # unused with SensorThings: a Task's POST is answered at once (kept for the hosts' calls)
         self.tap = Tap(now=self.real)
         self.tap.enabled = capture
         self.store = Store()  # created resources and their observations: they outlive restarts (D-11)
         self.accounts = Accounts()  # the server's accounts and user-to-role assignment (§9.3)
-        self.hub = Hub()  # push subscriptions (§9.2)
+        self.hub = Hub()  # MQTT subscriptions (§9.2)
         self.phases: dict[str, dict] = {}  # model -> {label, phase, detail}: what each model says of itself, for the shell
         self.local = None
         self.offering = Offering()  # what the next server start will publish
@@ -192,27 +192,35 @@ class Runtime:
         """Answering requests. While starting (its modules starting) and while down the server answers nothing."""
         return not self.down and self.server is not None and self.server.ready
 
-    # --- commands: pushed to subscribers (§9.1, §9.2) ----------------------------------
-    def push(self, cs: dict, cmd: dict) -> int:
-        """Write a command to every subscription to its control stream, at once; captured as it is written."""
-        subs = self.hub.subscribers(cs["id"])
-        for sub in subs:
-            who = sub.account.component if sub.account.component in ("models", "importer") else "client"
-            p = ", ".join(f"{k}={v}" for k, v in cmd["parameters"].items())
-            self.tap.emit("server", who, "K", f"{sub.model + ': ' if sub.model else ''}push: {p}"[:120], cmd,
-                          model=sub.model, push=True)
-            sub.put(cmd)
-        return len(subs)
+    # --- MQTT: what is published goes to every subscriber that may read it (§9.2) ----------------------
+    def publish(self, topic: str, message: dict, thing: dict | None = None, task: dict | None = None) -> int:
+        """Write a message to every subscription to its topic, at once, as FROST's broker does with
+        ``auth.mqtt.fineGrainedAuth``: only to a subscriber who may read the Thing it is about. A Task is captured as
+        it is written (``K``, pushed)."""
+        from .api import Access
 
-    def command_status(self, cmd_id: str, code: str, message: str = "") -> dict:
-        cmd = self.store.commands[cmd_id]
-        report = {"id": self.store.ids.next("status"), "command@id": cmd_id, "statusCode": code,
-                  "reportTime": iso_real(self.real())}
-        if message:
-            report["message"] = message
-        cmd["status"].append(report)
-        self.store.status_reports.setdefault(cmd["controlstream@id"], []).append(report)
-        return report
+        n = 0
+        for sub in self.hub.subscribers(topic):
+            if thing is not None and not Access(self.store, sub.account).reads(thing):
+                continue
+            if task is not None:
+                who = sub.account.component if sub.account.component in ("models", "importer") else "client"
+                p = ", ".join(f"{k}={v}" for k, v in task["parameters"].items())
+                self.tap.emit("server", who, "K", f"{sub.model + ': ' if sub.model else ''}MQTT: {p}"[:120], message,
+                              model=sub.model, push=True)
+            sub.put(message)
+            n += 1
+        return n
+
+    def report(self, receiver: dict, task_id: int, code: str, message: str = "") -> None:
+        """A receiver inside the server (the importer) reports a task's status: an observation on its ``status``
+        Datastream (the plan's decision, 2026-12-01). Models report over HTTP, as any client does."""
+        d = next((x for x in self.store.datastreams.values()
+                  if x["system"] == receiver["id"] and x["outputName"] == "status"), None)
+        if d is None:
+            return
+        row = {"task": float(task_id), "code": code, "message": message}
+        self.store.append_row(d, self.real() - C.SIM_EPOCH_UNIX, row)
 
     def set_role(self, user: str, role: str) -> None:
         self.accounts.set_role(user, role)
@@ -266,13 +274,14 @@ class Runtime:
         pending = any(r["published_now"] != r["published_next_start"] for r in rows) or (
             self.server is not None and self.server.lie_about_profile != self.lie_about_profile)
         st = self.store
-        home = st.system_by_uid(URN + "process:models")
         models = []
+        seen = set()
         for sysm in st.systems.values():
-            if home is None or sysm["parent"] != home["id"]:
+            if sysm["parent"] != URN + "process:models" or sysm["uid"] in seen:
                 continue
+            seen.add(sysm["uid"])
             mid = sysm["uid"].rsplit(":", 1)[-1]
-            mine = {s["id"] for s in st.systems.values() if s["id"] == sysm["id"] or s["parent"] == sysm["id"]}
+            mine = {s["id"] for s in st.systems.values() if s["uid"] in (sysm["uid"], sysm["uid"] + ":restricted")}
             models.append({"id": mid, "label": sysm["label"], **self.phases.get(mid, {}),
                            "datastreams": [d["outputName"] for d in st.datastreams.values()
                                            if d["system"] in mine and not d["replaced"]],

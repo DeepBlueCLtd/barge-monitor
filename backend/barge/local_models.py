@@ -3,8 +3,7 @@
 In the browser each model has its own worker (FR-33) and reaches the data server with ``fetch``
 through the relay; here they share the process but make exactly the same HTTP requests of the same
 ASGI application, with the same service credentials (``models/csmodel.py``), so the tests exercise
-the same code paths. A model's push subscription (§9.2) is a streamed answer of the application,
-held on the internal endpoint.
+the same code paths. A model's subscription to its MQTT topic (§9.2) is a streamed answer of the application's ``/mqtt``.
 
 The models run in an event loop of their own, kept between ticks, so that a subscription stays
 open: each tick runs one step of each model (§10.2: a few windows of the run in hand), then lets
@@ -28,7 +27,7 @@ import analysis  # noqa: E402
 
 from . import asgi  # noqa: E402
 from .accounts import password_of  # noqa: E402
-from .api import INTERNAL  # noqa: E402
+from .api import MQTT  # noqa: E402
 
 CORE = (data_cleanse.DataCleanse, summaries.Summaries, analysis.Analysis)
 SETTLE = 400  # loop iterations a tick may take to finish the models' work in hand (in-process: no real waiting)
@@ -56,11 +55,11 @@ class LocalModels:
         status, rh, payload = r
         return status, {k.lower(): v for k, v in rh}, payload
 
-    async def _stream(self, path, headers, internal=False):
-        """A streamed answer, in-process: (status, async iterator of chunks)."""
+    async def _stream(self, topic, headers):
+        """An MQTT topic, over the stand-in's ``/mqtt``, in-process: (status, async iterator of chunks)."""
         if not self.rt.running:
             raise csmodel.Unavailable("the data server does not answer")
-        path, _, query = path.partition("?")
+        path, query = MQTT, "topic=" + topic
         q: asyncio.Queue = asyncio.Queue()
         started: asyncio.Future = asyncio.get_running_loop().create_future()
 
@@ -72,7 +71,7 @@ class LocalModels:
             elif kind == "end":
                 q.put_nowait(None)
 
-        task = asyncio.ensure_future(asgi.call(self.app, "GET", (INTERNAL if internal else "") + path, query, None, "",
+        task = asyncio.ensure_future(asgi.call(self.app, "GET", path, query, None, "",
                                                list(headers.items()), "http://models", on_stream=on_stream))
 
         def done(t):
