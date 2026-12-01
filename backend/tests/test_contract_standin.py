@@ -95,7 +95,7 @@ def standin(data_folder):
             proc.kill()
 
 
-from tests.test_contract_uvicorn import Client  # noqa: E402 - the same client: real HTTP, /api-internal beside the API
+from tests.test_contract_uvicorn import Client  # noqa: E402 - the same client: real HTTP, MQTT over /mqtt
 from barge.accounts import basic  # noqa: E402
 
 OWNER = {"Authorization": basic("owner", "demo-owner")}
@@ -112,7 +112,7 @@ def test_contract_suite_against_the_standin(standin):
 def _answers(c) -> httpx.Response:
     for _ in range(200):
         try:
-            return c.get("")
+            return c.get("v1.1")
         except httpx.TransportError:
             time.sleep(0.05)
     raise AssertionError("the stand-in never answered again")
@@ -121,7 +121,7 @@ def _answers(c) -> httpx.Response:
 def test_starting_and_down_answer_nothing_and_no_instance_identifier(standin):
     """§9.1 (4.7): no 503 and no instance identifier; while starting and while down, no answer at all."""
     c = httpx.Client(base_url=standin.base, timeout=30, headers=OWNER)
-    r = c.get("")
+    r = c.get("v1.1")
     assert r.status_code == 200 and "x-server-instance" not in r.headers and "etag" not in r.headers
     state = standin.control("restart-server")
     assert state["backend"] == "standin" and state["server"] == "waiting"
@@ -129,30 +129,70 @@ def test_starting_and_down_answer_nothing_and_no_instance_identifier(standin):
     assert r.status_code == 200 and "x-server-instance" not in r.headers
     standin.control("down")
     with pytest.raises(httpx.TransportError):
-        c.get("")
+        c.get("v1.1")
     standin.control("up")
     assert _answers(c).status_code == 200
 
 
+def _things(c, p) -> dict:
+    """uid -> Thing id (the lowest id wins)."""
+    body = c.get(p + "v1.1/Things", params={"$top": "1000", "$orderby": "id desc"}).json()
+    return {t["properties"]["uid"]: t["@iot.id"] for t in body["value"]}
+
+
+def _streams(c, p, tid, kind=None) -> list:
+    """A Thing's Datastreams and MultiDatastreams, each with ``kind``."""
+    out = []
+    for k in ((kind,) if kind else ("Datastreams", "MultiDatastreams")):
+        for d in c.get(f"{p}v1.1/Things({tid})/{k}", params={"$top": "1000"}).json()["value"]:
+            out.append(dict(d, kind=k))
+    return out
+
+
+def _stream(c, p, tid, output) -> dict:
+    return next(d for d in _streams(c, p, tid) if d["properties"]["outputName"] == output)
+
+
+def _rows(c, p, d, params=None) -> list:
+    """Observations as dataArray rows, following @iot.nextLink."""
+    path = f"{p}v1.1/{d['kind']}({d['@iot.id']})/Observations"
+    q = {"$resultFormat": "dataArray", "$select": "phenomenonTime,result", "$orderby": "id asc", "$top": "50000",
+         **(params or {})}
+    out = []
+    while path:
+        body = c.get(path, params=q).json()
+        out += [r for b in body["value"] for r in b["dataArray"]]
+        nxt = body.get("@iot.nextLink")
+        if not nxt or "$top" in (params or {}):
+            break
+        path, q = p + nxt[nxt.index("v1.1/"):], None
+    return out
+
+
+def _described(d) -> dict:
+    """What a datastream declares, without its identifiers and links."""
+    return {k: v for k, v in d.items() if not k.startswith("@iot") and "@iot.navigationLink" not in k and k != "kind"}
+
+
 def test_a_role_change_takes_effect_on_the_next_request(standin):
-    """FR-116, D-151, through the admin stub's control action (set-role)."""
+    """FR-116, D-151, through the admin stub's control action (set-role): the CO₂ analyser is absent to a role
+    without emissions, there on the next request after the change (the Projects plugin, §9.3)."""
     friend = httpx.Client(base_url=standin.base, timeout=30, headers={"Authorization": basic("friend", "demo-friend")})
-    sy = {s["uniqueId"]: s["id"] for s in friend.get("systems", params={"searchMembers": "true", "f": "application/sml+json"}).json()["items"]}
-    co2 = sy["urn:x-barge:sensor:stern:co2"]
-    ds = friend.get(f"systems/{co2}/datastreams").json()["items"][0]["id"]  # described to everyone (D-351)
-    obs = f"datastreams/{ds}/observations"
-    assert friend.get(obs).status_code == 403
+    owner = httpx.Client(base_url=standin.base, timeout=30, headers=OWNER)
+    co2 = _things(owner, "")["urn:x-barge:sensor:stern:co2"]
+    path = f"v1.1/Things({co2})/MultiDatastreams"
+    assert friend.get(path).status_code == 404
     standin.control("set-role", {"user": "friend", "role": "viewer-emissions"})
     try:
-        assert friend.get(obs).status_code == 200
+        assert friend.get(path).status_code == 200
     finally:
         standin.control("set-role", {"user": "friend", "role": "viewer"})
-    assert friend.get(obs).status_code == 403
+    assert friend.get(path).status_code == 404
 
 
 def test_the_importer_is_the_same_in_both_back_ends(standin, data_folder):
     """PR-06: the stand-in's importer is the Python one's twin. Over the same folder, Mission A (imported silently)
-    and Mission C (imported on request) are served identically: catalogue, identifiers, schemas, observations."""
+    and Mission C (imported on request) are served identically: catalogue, identifiers, datastreams, observations."""
     from fastapi.testclient import TestClient
 
     from barge.api import create_app
@@ -166,46 +206,37 @@ def test_the_importer_is_the_same_in_both_back_ends(standin, data_folder):
     rt.loop.run_until_complete(rt.importer.import_file(entry))
     py = TestClient(create_app(rt), headers=OWNER)
     js = httpx.Client(base_url=standin.base, timeout=60, headers=OWNER)
-    uid = lambda c, p: {s["uniqueId"]: s["id"] for s in c.get(p + "systems", params={"searchMembers": "true", "f": "application/sml+json"}).json()["items"]}  # noqa: E731
-    sy_py, sy_js = uid(py, "/"), uid(js, "")
-    assert sy_py["urn:x-barge:importer"] == sy_js["urn:x-barge:importer"]
-    swe = {"f": "application/swe+json", "limit": "100000"}
-    listing = lambda c, p, sid: c.get(f"{p}systems/{sid}/datastreams").json()["items"]  # noqa: E731
-    cat_py = next(x for x in listing(py, "/", sy_py["urn:x-barge:importer"]) if x["outputName"] == "catalogue")
-    cat_js = next(x for x in listing(js, "", sy_js["urn:x-barge:importer"]) if x["outputName"] == "catalogue")
-    fold = lambda rows: {r["file"]: {k: v for k, v in r.items() if k != "time"} for r in rows}  # noqa: E731
-    rows_js = js.get(f"datastreams/{cat_js['id']}/observations", params=swe).json()
-    if not any(r["file"] == c_file and r["status"] == "imported" for r in rows_js):
-        ics = next(x for x in js.get(f"systems/{sy_js['urn:x-barge:importer']}/controlstreams").json()["items"])
-        js.post(f"controlstreams/{ics['id']}/commands", json={"parameters": {"action": "import", "file": c_file}})
+    sy_py, sy_js = _things(py, "/"), _things(js, "")
+    imp = "urn:x-barge:importer"
+    assert sy_py[imp] == sy_js[imp]
+    cat_py, cat_js = _stream(py, "/", sy_py[imp], "catalogue"), _stream(js, "", sy_js[imp], "catalogue")
+    fold = lambda rows: {r[1]["file"]: r[1] for r in rows}  # noqa: E731 - the latest entry per file
+    rows_js = _rows(js, "", cat_js)
+    if not any(r[1]["file"] == c_file and r[1]["status"] == "imported" for r in rows_js):
+        cap = js.get(f"v1.1/Things({sy_js[imp]})/TaskingCapabilities").json()["value"][0]
+        js.post(f"v1.1/TaskingCapabilities({cap['@iot.id']})/Tasks",
+                json={"taskingParameters": {"action": "import", "file": c_file}})
         for _ in range(100):
-            rows_js = js.get(f"datastreams/{cat_js['id']}/observations", params=swe).json()
-            if any(r["file"] == c_file and r["status"] == "imported" for r in rows_js):
+            rows_js = _rows(js, "", cat_js)
+            if any(r[1]["file"] == c_file and r[1]["status"] == "imported" for r in rows_js):
                 break
             time.sleep(0.1)
-    rows_py = py.get(f"/datastreams/{cat_py['id']}/observations", params=swe).json()
+    rows_py = _rows(py, "/", cat_py)
     assert fold(rows_py) == fold(rows_js)
     datasets = [r["dataset"] for r in fold(rows_py).values() if r["status"] == "imported"]
     assert len(datasets) == 2
     for ds in datasets:
         for sensor in ("urn:x-barge:sensor:bow", "urn:x-barge:sensor:stern", "urn:x-barge:sensor:bow:co2", "urn:x-barge:sensor:stern:co2"):
             out = ("co2__" if sensor.endswith("co2") else "weather__") + ds
-            a = next(x for x in listing(py, "/", sy_py[sensor]) if x["outputName"] == out)
-            b = next(x for x in listing(js, "", sy_js[sensor]) if x["outputName"] == out)
-            assert a["phenomenonTime"] == b["phenomenonTime"], (sensor, out)
-            if ds.startswith("mission-a"):  # made before anything else: the same opaque identifiers
-                assert a["id"] == b["id"], (sensor, out)
-            sa = py.get(f"/datastreams/{a['id']}/schema", params={"obsFormat": "application/swe+json"}).json()
-            sb = js.get(f"datastreams/{b['id']}/schema", params={"obsFormat": "application/swe+json"}).json()
-            assert sa == sb, (sensor, out)
-            for params in ({"limit": "5000", "f": "application/swe+json"}, {"resultTime": "latest", "f": "application/swe+json"},
-                           {"phenomenonTime": a["phenomenonTime"][0] + "/..", "limit": "3"}):
-                ra = py.get(f"/datastreams/{a['id']}/observations", params=params).json()
-                rb = js.get(f"datastreams/{b['id']}/observations", params=params).json()
-                if isinstance(ra, dict):  # observation resources carry their datastream's id
-                    ra = [{k: v for k, v in x.items() if k not in ("id", "datastream@id")} for x in ra["items"]]
-                    rb = [{k: v for k, v in x.items() if k not in ("id", "datastream@id")} for x in rb["items"]]
-                assert ra == rb, (sensor, out, params)
+            a = _stream(py, "/", sy_py[sensor], out)
+            b = _stream(js, "", sy_js[sensor], out)
+            assert _described(a) == _described(b), (sensor, out)
+            if ds.startswith("mission-a"):  # made before anything else: the same identifiers
+                assert a["@iot.id"] == b["@iot.id"], (sensor, out)
+            t0 = a["phenomenonTime"].split("/")[0]
+            for params in ({"$top": "5000", "$orderby": "phenomenonTime asc"}, {"$top": "1", "$orderby": "id desc"},
+                           {"$filter": f"phenomenonTime ge {t0}", "$top": "3", "$orderby": "phenomenonTime asc"}):
+                assert _rows(py, "/", a, params) == _rows(js, "", b, params), (sensor, out, params)
 
 
 def test_the_models_declare_the_same_outputs_in_both_back_ends(standin, data_folder):
@@ -222,23 +253,25 @@ def test_the_models_declare_the_same_outputs_in_both_back_ends(standin, data_fol
         rt.tick()
     py = TestClient(create_app(rt), headers=OWNER)
     js = httpx.Client(base_url=standin.base, timeout=60, headers=OWNER)
-    sys_of = lambda c, p: {s["uniqueId"]: s["id"] for s in c.get(p + "systems", params={"searchMembers": "true", "f": "application/sml+json"}).json()["items"]}  # noqa: E731
-    sy_py, sy_js = sys_of(py, "/"), sys_of(js, "")
+    sy_py, sy_js = _things(py, "/"), _things(js, "")
     a = next(d["id"] for d in rt.importer.datasets.values() if d["file"].startswith("MISSION_A"))
-    swe = {"obsFormat": "application/swe+json"}
     for m in ("data-cleanse", "summaries", "analysis"):
         for uid in (f"urn:x-barge:process:{m}", f"urn:x-barge:process:{m}:restricted"):
             outs = {}
             for c, p, sy in ((py, "/", sy_py), (js, "", sy_js)):
-                log = []
+                log, items = [], []
                 for _ in range(600):  # the stand-in processes in the background
-                    items = [x for x in c.get(f"{p}systems/{sy[uid]}/datastreams").json()["items"] if x["outputName"].endswith(a)]
-                    runs = next((x for x in items if x["outputName"] == f"runs__{a}"), None)
-                    log = c.get(f"{p}datastreams/{runs['id']}/observations", params={"f": "application/swe+json"}).json() if runs else []
+                    items = [x for x in _streams(c, p, sy[uid]) if x["properties"]["outputName"].endswith(a)]
+                    runs = next((x for x in items if x["properties"]["outputName"] == f"runs__{a}"), None)
+                    log = [r[1] for r in _rows(c, p, runs)] if runs else []
                     if uid.endswith(":restricted") or (log and log[-1]["status"] == "complete"):
                         break
                     time.sleep(0.1)
                 if not uid.endswith(":restricted"):
                     assert log[-1]["status"] == "complete" and log[-1]["run_id"] == f"{m}-{a}-1", (p, m, log[-1:])
-                outs[p] = {x["outputName"]: c.get(f"{p}datastreams/{x['id']}/schema", params=swe).json() for x in items}
+                outs[p] = {x["properties"]["outputName"]: _described(x) for x in items}
+            for d in outs.values():  # the time a run covers differs: the stand-in's methods are simpler
+                for x in d.values():
+                    x.pop("phenomenonTime", None)
+                    x.pop("resultTime", None)
             assert outs["/"] == outs[""], (uid, sorted(outs["/"]), sorted(outs[""]))

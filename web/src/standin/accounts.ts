@@ -5,6 +5,11 @@
 // labelled as such wherever they appear, and a developed system never ships or pre-populates
 // credentials (FR-102). Roles are read on every request: a change takes effect on the next one
 // (FR-116, D-151).
+//
+// Projects (FROST-Server's Projects plugin, §9.3): every Thing is in one or more Projects; an account reads a
+// Thing when one of its Projects is public or it holds a role in one of them, and creates under it only with
+// `create` there. A role maps onto project roles (`projectRoles`), worked out on every request; deploy/frost/
+// configure.py writes the same table into FROST's UserProjectRoles.
 
 export type Role = 'owner' | 'viewer-emissions' | 'viewer' | 'service' | 'service-no-co2';
 export const ROLES: Record<Role, string> = {
@@ -79,9 +84,47 @@ export function parseBasic(header: string | null | undefined): [string, string] 
   return i < 0 ? null : [text.slice(0, i), text.slice(i + 1)];
 }
 
-/** The delivered user-to-role assignment, as a receiving model looks a `sender` up (FR-112a, D-152). */
-export function roleOf(user: string): Role | null {
-  return demoAccounts().get(user)?.role ?? null;
+export const MODELS = MODEL_SERVICES.map((u) => u.slice(4)); // data-cleanse, summaries, analysis, new-model-1, new-model-2
+
+/** The server's Projects, as its configuration makes them: [name, public, description] (accounts.projects). */
+export function projects(): [string, boolean, string][] {
+  const out: [string, boolean, string][] = [
+    ['public', true, 'The platform, Models and the feature of interest'],
+    ['sensors', true, 'The bow and stern sensors'],
+    ['emissions-sensors', false, 'The CO₂ analysers (restricted, FR-93)'],
+    ['importer', true, 'The CSV importer'],
+  ];
+  for (const m of MODELS) {
+    out.push([`model-${m}`, true, `The model ${m}`]);
+    out.push([`model-${m}-restricted`, false, `The model ${m}: outputs derived from CO₂ (restricted, FR-112)`]);
+  }
+  for (const u of USERS) out.push([`workspace-${u}`, false, `Data of interest saved by ${u} (FR-94)`]);
+  return out;
+}
+
+/** The roles an account holds in a Project, from its current role (FR-116: read on every request). */
+export function projectRoles(acct: Account, project: string): Set<string> {
+  const co2 = CO2_ROLES.has(acct.role);
+  const user = acct.kind === 'user';
+  const S = (...r: string[]) => new Set(r);
+  if (project === 'sensors') return acct.user === 'svc-importer' ? S('create') : S();
+  if (project === 'emissions-sensors') return acct.user === 'svc-importer' ? S('create', 'read') : co2 ? S('read') : S();
+  if (project === 'importer') return acct.user === 'svc-importer' ? S('create') : user ? S('taskcreate') : S();
+  if (project.startsWith('workspace-')) return user && project === `workspace-${acct.user}` ? S('create', 'read') : S();
+  if (project.startsWith('model-')) {
+    const restricted = project.endsWith('-restricted');
+    const m = restricted ? project.slice(6, -'-restricted'.length) : project.slice(6);
+    if (acct.user === `svc-${m}`) return S('create', 'read');
+    if (restricted) return user && co2 ? S('read', 'taskcreate') : co2 ? S('read') : S();
+    return user ? S('taskcreate') : S();
+  }
+  return S();
+}
+
+/** FROST's global roles: every account logs in (`user`) and may add ObservedProperties; a service account with CO₂
+ * reads everything (`read`). */
+export function globalRoles(acct: Account): Set<string> {
+  return acct.role === 'service' ? new Set(['user', 'obspropcreate', 'read']) : new Set(['user', 'obspropcreate']);
 }
 
 /** The server's account table and user-to-role assignment. Kept across restarts. */

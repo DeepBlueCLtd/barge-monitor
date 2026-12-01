@@ -1,18 +1,20 @@
-// What every stand-in model is written against: the data server, over HTTP only
+// What every stand-in model is written against: the data server, over HTTP and MQTT only
 // (docs/v4-interfaces.md §10.1; backend/models/csmodel.py, the reference).
 //
-// `ModelApi` is the 4.7 interface: every method is one or more requests with the
-// model's service credentials, behaving as OpenSensorHub requires (§9.1): discovery
-// by searchMembers, SensorML as application/sml+json, 201 with the existing Location,
-// f=application/swe+json and paging by offset, "NaN" both ways, one observation per
-// POST, commands pushed on a subscription held on the internal endpoint (§9.2), and a
-// command's outcome as its latest status report other than PENDING (D-199).
+// `ModelApi` is the interface of §10.1: every method is one or more SensorThings API requests with the
+// model's service credentials, as a configured FROST-Server requires (§9.1, docs/sta-subset.md): a Thing
+// found by properties/uid, a datastream by properties/outputName (POST always creates, so each is looked
+// up first, in the model's own Project); a record is a MultiDatastream, a log a Datastream with a JSON
+// result; null for a missing value; reads as dataArray following @iot.nextLink; many observations in one
+// CreateObservations; a command is a Task on a TaskingCapability, published on MQTT (§9.2), its status
+// reported as observations on the receiver's `status` Datastream.
 //
 // `Model` and `Runner` are 4.7's (§10.2): a model follows no clock and no current
 // dataset; the runner finds datasets in the importer's catalogue, declares a new
 // one's datastreams, processes the whole dataset in windows aligned to its start
 // and logs each run in runs__{ds}. Times are Unix seconds throughout.
-import { basic, passwordOf, roleOf } from '../accounts';
+import statusJson from '../../../../contracts/swe/status-record.json';
+import { basic, passwordOf } from '../accounts';
 import type { HttpRequest, HttpResponse } from '../api';
 import { DEF, SOSA, URN } from '../constants';
 import { Cols, NUMERIC } from '../resources';
@@ -31,9 +33,16 @@ export const LABELS: Record<string, string> = {
   apparent_wind_direction: 'Wind direction', solar_irradiance: 'Solar irradiance', water_temperature: 'Water temp', co2: 'CO₂',
 };
 export const PRECIP = ['none', 'drizzle', 'rain', 'showers'];
-const PAGE = 50_000; // observations asked for per request
-const SWE = 'application%2Fswe%2Bjson';
-const IN_FLIGHT = 16; // observations published at once: one POST each, several in flight
+const PAGE = 50_000; // observations asked for per request ($top; the deployment's maxTop)
+const BATCH = 2_000; // observations per CreateObservations request (publishMany)
+const V = '/v1.1';
+const OM = 'http://www.opengis.net/def/observationType/OGC-OM/2.0/';
+const OBS_TYPE: Record<string, string> = {
+  Quantity: OM + 'OM_Measurement', Count: OM + 'OM_CountObservation', Category: OM + 'OM_CategoryObservation',
+  Boolean: OM + 'OM_TruthObservation', Text: OM + 'OM_Observation', Time: OM + 'OM_Observation',
+};
+/** The FeatureOfInterest every observation names (the server's configuration). */
+const FEATURE = URN + 'feature:barge';
 
 /** The seven quantities, with the definitions of the raw parameters they come from (FR-29). */
 export function measurementFields(): Component[] {
@@ -50,19 +59,29 @@ export class Rejected extends Error {}
 /** A model cannot run on what it has (Python's ValueError in the models). */
 export class NoRun extends Error {}
 
+/** A Task as a receiver sees it: its id, its parameters, the capability it came on. */
 export interface Command {
-  id: string;
-  issueTime: string;
+  id: number;
   parameters: Record<string, unknown>;
-  sender?: string;
+  key?: string;
+  /** It came on the capability of the model's restricted Thing (FR-112a). */
+  restricted?: boolean;
 }
 
-/** A command's outcome: its latest status report other than PENDING (D-199). */
-export function commandOutcome(reports: Record<string, any>[], cmdId: string): Record<string, any> | null {
-  const mine = reports.filter((r) => r['command@id'] === cmdId && r.statusCode !== 'PENDING');
-  mine.sort((a, b) => String(a.reportTime ?? '').localeCompare(String(b.reportTime ?? '')));
-  return mine.length ? mine[mine.length - 1] : null;
+/** A log is a Datastream with one JSON result; everything else is a MultiDatastream (docs/sta-subset.md). */
+export function logOutput(output: string): boolean {
+  return output === 'catalogue' || output === 'status' || output === 'data-of-interest' || output.startsWith('runs__');
 }
+
+/** The Project a model's Thing goes in (accounts.ts): `model-{m}`, or `model-{m}-restricted`. */
+export function projectFor(uid: string): string {
+  const rest = uid.slice((URN + 'process:').length);
+  const i = rest.indexOf(':');
+  return i >= 0 && rest.slice(i + 1) === 'restricted' ? `model-${rest.slice(0, i)}-restricted` : `model-${i >= 0 ? rest.slice(0, i) : rest}`;
+}
+
+/** A string literal in $filter (quotes doubled), URL-encoded. */
+const quoted = (s: string) => encodeURIComponent(`'${s.replace(/'/g, "''")}'`);
 
 function isoUnix(u: number): string {
   const ms = Math.round(u * 1000);
@@ -74,32 +93,53 @@ function fromIso(v: string): number {
   return Date.parse(v) / 1000;
 }
 
-/** One value as published: NaN as "NaN" (§9.1). */
+const missing = (v: unknown) => v === null || v === undefined || (typeof v === 'number' && Number.isNaN(v));
+
+/** One value as published: NaN as JSON null (SensorThings). */
 function jsonValue(ty: string, v: unknown, toIso: (t: number) => string): unknown {
-  if (ty === 'Quantity') return v === null || v === undefined || (typeof v === 'number' && Number.isNaN(v)) ? 'NaN' : Number(v);
-  if (ty === 'Count') return v === null || v === undefined || (typeof v === 'number' && Number.isNaN(v)) ? 0 : Math.trunc(Number(v));
-  if (ty === 'Boolean') return v === null || v === undefined || (typeof v === 'number' && Number.isNaN(v)) ? null : !!v;
-  if (ty === 'Time') return v === null || v === undefined || (typeof v === 'number' && Number.isNaN(v)) ? null : typeof v === 'string' ? v : toIso(Number(v));
-  return typeof v === 'number' && Number.isNaN(v) ? null : v ?? null;
+  if (missing(v)) return null;
+  if (ty === 'Quantity') return Number(v);
+  if (ty === 'Count') return Math.trunc(Number(v));
+  if (ty === 'Boolean') return !!v;
+  if (ty === 'Time') return typeof v === 'string' ? v : toIso(Number(v));
+  return v;
+}
+
+/** An absolute @iot.nextLink as a path from the server's root (`/v1.1/...`). */
+function relative(link: unknown): string | null {
+  if (typeof link !== 'string' || !link) return null;
+  const i = link.indexOf(V + '/');
+  return i >= 0 ? link.slice(i) : null;
+}
+
+function uomOf(f: Component): Record<string, string | null> {
+  const code = (f as { uom?: { code?: string } }).uom?.code;
+  if (f.type === 'Quantity' && code) return { name: code, symbol: code, definition: `http://unitsofmeasure.org/ucum.html#para-${code}` };
+  return { name: null, symbol: null, definition: null };
 }
 
 type Send = (req: HttpRequest) => Promise<HttpResponse | null>;
+type Ref = [kind: string, id: number];
+type Made = { what: 'stream' | 'capability'; uid: string; body: Record<string, any> };
 
 /**
- * What a model does with the data server (§10.1; `Api` in backend/models/csmodel.py). In the stand-in the models share a
- * worker with the server, so `send` hands each request straight to the HTTP layer; nothing else differs. A datastream or
- * control stream is named by a key, `"<system uniqueId>|<name>"`, that outlives restarts.
+ * What a model does with the data server (§10.1; `Api` in backend/models/csmodel.py): SensorThings requests with its
+ * service credentials. In the stand-in the models share a worker with the server, so `send` hands each request straight
+ * to the HTTP layer; an MQTT subscription is the stand-in's `/mqtt` stream. A datastream or tasking capability is named
+ * by a key, `"<Thing uid>|<outputName or inputName>"`, that outlives restarts.
  */
 export class ModelApi {
   quiet = false;
   retryS = 1;
   private lastReal = 0;
-  readonly roleOf = roleOf;
   private readonly auth: string;
-  private systems = new Map<string, string>(); // uniqueId -> id
-  private ids = new Map<string, string>(); // key -> datastream or control stream id
-  private types = new Map<string, Map<string, string>>(); // datastream id -> field -> type
-  readonly made = new Map<string, { kind: string; uid: string; body: Record<string, any> }>();
+  private systems = new Map<string, number>(); // uid -> Thing id
+  private ids = new Map<string, Ref>(); // key -> (entity set, id)
+  private types = new Map<string, Map<string, string>>(); // "kind(id)" -> field -> type, without time
+  private made = new Map<string, Made>();
+  private projects = new Map<string, number>();
+  private thingProjects = new Map<number, { '@iot.id': number }[]>();
+  private featureId: number | null = null;
 
   constructor(readonly model: string, readonly user: string, private readonly send: Send, private readonly rt: { real(): number; tap: Tap }) {
     this.auth = basic(user, passwordOf(user));
@@ -122,6 +162,9 @@ export class ModelApi {
     this.systems.clear();
     this.ids.clear();
     this.types.clear();
+    this.projects.clear();
+    this.thingProjects.clear();
+    this.featureId = null;
   }
 
   iso(t: number): string {
@@ -145,18 +188,17 @@ export class ModelApi {
     return h;
   }
 
-  private async raw(method: string, target: string, body?: unknown, ctype = 'application/json', internal = false): Promise<HttpResponse> {
-    // Subscribing (internal) is part of registering: counted, not drawn (§2); the commands pushed on it are drawn.
-    const headers = this.headers(this.quiet || internal);
+  private async raw(method: string, target: string, body?: unknown, quiet = this.quiet): Promise<HttpResponse> {
+    const headers = this.headers(quiet);
     let raw: Uint8Array | null = null;
     if (body !== undefined) {
       raw = new TextEncoder().encode(JSON.stringify(body));
-      headers.push(['content-type', ctype]);
+      headers.push(['content-type', 'application/json']);
     }
     const q = target.indexOf('?');
     const res = await this.send({
       method, path: q < 0 ? target : target.slice(0, q), query: q < 0 ? '' : target.slice(q + 1), body: raw, headers,
-      rootPath: internal ? '/api-internal' : '', origin: 'http://models',
+      rootPath: '', origin: 'http://models',
     });
     if (res === null) { // the server is starting or down: no answer at all
       this.rt.tap.emit('models', 'server', 'Q', `${this.model}: ${method} ${target}: no answer, the server is down`,
@@ -166,8 +208,8 @@ export class ModelApi {
     return res;
   }
 
-  async request(method: string, target: string, body?: unknown, ctype = 'application/json', ok = [200, 201]): Promise<{ status: number; headers: Map<string, string>; text: string }> {
-    const res = await this.raw(method, target, body, ctype);
+  async request(method: string, target: string, body?: unknown, ok = [200, 201]): Promise<{ status: number; headers: Map<string, string>; text: string }> {
+    const res = await this.raw(method, target, body);
     const text = new TextDecoder().decode(res.body);
     if (!ok.includes(res.status)) {
       const msg = `${method} ${target}: ${res.status}`;
@@ -177,92 +219,157 @@ export class ModelApi {
   }
 
   private async get(target: string): Promise<any> {
-    return JSON.parse((await this.request('GET', target)).text); // JSON whatever the Content-Type says (D-196)
+    return JSON.parse((await this.request('GET', target)).text);
   }
 
-  private static located(h: Map<string, string>): string {
-    return h.get('location')!.replace(/\/+$/, '').split('/').pop()!;
+  private static located(h: Map<string, string>): number {
+    const loc = h.get('location')!.replace(/\/+$/, '');
+    return Number(loc.slice(loc.lastIndexOf('(') + 1, -1));
   }
 
   // --- discovery ----------------------------------------------------------------------------------
-  async findSystem(uid: string): Promise<string | null> {
+  /** A Thing by properties/uid (the lowest id when there are several). */
+  async findSystem(uid: string): Promise<number | null> {
     if (!this.systems.has(uid)) {
-      // Every system, subsystems included (D-193); the listing carries no parent link.
-      for (const s of (await this.get('/systems?searchMembers=true&f=application%2Fsml%2Bjson&limit=100000')).items) {
-        this.systems.set(s.uniqueId ?? s.properties?.uid, s.id);
-      }
+      const doc = await this.get(`${V}/Things?$filter=properties/uid%20eq%20${quoted(uid)}&$orderby=id%20asc&$top=1`);
+      if (doc.value?.length) this.systems.set(uid, doc.value[0]['@iot.id']);
     }
     return this.systems.get(uid) ?? null;
   }
 
-  /** The key of a datastream, or null while it is not there. */
+  private remember(key: string, kind: string, entity: Record<string, any>): void {
+    if (key) this.ids.set(key, [kind, entity['@iot.id']]);
+    const props = entity.properties ?? {};
+    const fields: Component[] | undefined = kind === 'MultiDatastreams' ? props.fields : props.resultSchema?.fields;
+    if (fields) this.types.set(`${kind}(${entity['@iot.id']})`, new Map(fields.filter((f) => f.name !== 'time').map((f) => [f.name, f.type])));
+  }
+
+  /** The key of a datastream (a Datastream for a log, else a MultiDatastream), or null while it is not there. */
   async find(systemUid: string, outputName: string): Promise<string | null> {
     const sid = await this.findSystem(systemUid);
     if (sid === null) return null;
-    const d = ((await this.get(`/systems/${sid}/datastreams?limit=100000`)).items as any[]).find((x) => x.outputName === outputName);
-    if (!d) return null;
+    const kind = logOutput(outputName) ? 'Datastreams' : 'MultiDatastreams';
+    const doc = await this.get(`${V}/Things(${sid})/${kind}?$filter=properties/outputName%20eq%20${quoted(outputName)}&$orderby=id%20asc&$top=1`);
+    if (!doc.value?.length) return null;
     const key = `${systemUid}|${outputName}`;
-    this.ids.set(key, d.id);
+    this.remember(key, kind, doc.value[0]);
     return key;
   }
 
   async findControlstream(systemUid: string, inputName: string): Promise<string | null> {
     const sid = await this.findSystem(systemUid);
     if (sid === null) return null;
-    const c = ((await this.get(`/systems/${sid}/controlstreams`)).items as any[]).find((x) => x.inputName === inputName);
-    if (!c) return null;
+    const doc = await this.get(`${V}/Things(${sid})/TaskingCapabilities?$filter=properties/inputName%20eq%20${quoted(inputName)}&$orderby=id%20asc&$top=1`);
+    if (!doc.value?.length) return null;
     const key = `${systemUid}|${inputName}`;
-    this.ids.set(key, c.id);
+    this.ids.set(key, ['TaskingCapabilities', doc.value[0]['@iot.id']]);
     return key;
   }
 
-  // --- registering (FR-28): 201 with the existing Location is success -----------------------------
-  async createSystem(body: Record<string, unknown>, parentUid: string | null = null): Promise<string> {
-    let path = '/systems';
-    if (parentUid) {
-      const pid = await this.findSystem(parentUid);
-      if (pid === null) throw new NotFound(`system ${parentUid} is not there`);
-      path = `/systems/${pid}/subsystems`;
+  async project(name: string): Promise<number> {
+    if (!this.projects.has(name)) {
+      const doc = await this.get(`${V}/Projects?$filter=name%20eq%20${quoted(name)}`);
+      if (!doc.value?.length) throw new NotFound(`project ${name} is not there`);
+      this.projects.set(name, doc.value[0]['@iot.id']);
     }
-    const r = await this.request('POST', path, { type: 'SimpleProcess', ...body }, 'application/sml+json'); // SensorML (D-194)
+    return this.projects.get(name)!;
+  }
+
+  /** The FeatureOfInterest every observation names (FROST needs one: no Thing here has a Location). */
+  async feature(): Promise<number> {
+    if (this.featureId === null) {
+      const doc = await this.get(`${V}/FeaturesOfInterest?$filter=properties/uid%20eq%20${quoted(FEATURE)}`);
+      if (!doc.value?.length) throw new NotFound('the feature of interest is not there');
+      this.featureId = doc.value[0]['@iot.id'];
+    }
+    return this.featureId!;
+  }
+
+  // --- registering (FR-28): look up, then create (SensorThings' POST always creates) ---------------
+  async createSystem(body: Record<string, any>, parentUid: string | null = null, project: string | null = null): Promise<number> {
+    const uid = String(body.uniqueId);
+    const found = await this.findSystem(uid);
+    if (found !== null) return found;
+    const props: Record<string, unknown> = { uid, definition: body.definition ?? SOSA + 'System', assetType: body.assetType ?? 'Process' };
+    if (parentUid) props.parent = parentUid;
+    const pid = await this.project(project ?? projectFor(uid));
+    const r = await this.request('POST', `${V}/Things`, { name: body.label, description: body.description || body.label, properties: props,
+      Projects: [{ '@iot.id': pid }] });
     const sid = ModelApi.located(r.headers);
-    this.systems.set(String(body.uniqueId), sid);
+    this.systems.set(uid, sid);
     return sid;
   }
 
-  private uidOf(systemId: string): string {
+  private uidOf(systemId: number): string {
     for (const [u, i] of this.systems) if (i === systemId) return u;
-    throw new Error(`unknown system ${systemId}`);
+    throw new Error(`unknown Thing ${systemId}`);
   }
 
-  async createDatastream(systemId: string, body: Record<string, any>): Promise<string> {
+  /** A Thing's Projects, as references: a new Sensor or Actuator goes in the same ones (FROST's Projects rule). */
+  async thingProjectsOf(systemId: number): Promise<{ '@iot.id': number }[]> {
+    if (!this.thingProjects.has(systemId)) {
+      const doc = await this.get(`${V}/Things(${systemId})/Projects?$select=id`);
+      this.thingProjects.set(systemId, (doc.value ?? []).map((p: any) => ({ '@iot.id': p['@iot.id'] })));
+    }
+    return this.thingProjects.get(systemId)!;
+  }
+
+  /** The entity set and the body of a new datastream for a record (`name`, `outputName`, `schema`). */
+  streamBody(uid: string, body: Record<string, any>, projects: unknown[] = []): [string, Record<string, any>] {
+    const out: string = body.outputName;
+    const rec = body.schema as DataRecord;
+    const fields = rec.fields.filter((f) => !(f.type === 'Time' && f.name === 'time'));
+    const sensor = { name: `${this.model} procedure`, description: `How ${uid} makes its outputs`, encodingType: 'text/plain', metadata: uid,
+      Projects: projects };
+    const common = { name: body.name ?? out, description: body.description || (body.name ?? out), Sensor: sensor };
+    if (logOutput(out)) {
+      const op = out.split('__')[0];
+      return ['Datastreams', { ...common, observationType: OM + 'OM_Observation', unitOfMeasurement: { name: null, symbol: null, definition: null },
+        ObservedProperty: { name: op, definition: DEF + op, description: rec.label ?? out },
+        properties: { outputName: out, resultSchema: { ...rec, fields } } }];
+    }
+    return ['MultiDatastreams', { ...common, observationType: OM + 'OM_ComplexObservation',
+      multiObservationDataTypes: fields.map((f) => OBS_TYPE[f.type]), unitOfMeasurements: fields.map(uomOf),
+      ObservedProperties: fields.map((f) => ({ name: f.name, definition: f.definition || DEF + f.name, description: f.label ?? f.name })),
+      properties: { outputName: out, fields } }];
+  }
+
+  async createDatastream(systemId: number, body: Record<string, any>): Promise<string> {
     const uid = this.uidOf(systemId);
     const key = `${uid}|${body.outputName}`;
-    const made = { name: body.name ?? body.outputName, outputName: body.outputName, schema: { obsFormat: 'application/swe+json', recordSchema: body.schema } };
-    this.made.set(key, { kind: 'datastreams', uid, body: made });
-    const id = ModelApi.located((await this.request('POST', `/systems/${systemId}/datastreams`, made)).headers);
-    this.ids.set(key, id);
-    this.types.set(id, new Map((body.schema as DataRecord).fields.map((f) => [f.name, f.type])));
+    this.made.set(key, { what: 'stream', uid, body });
+    if ((await this.find(uid, body.outputName)) !== null) return key;
+    const [kind, made] = this.streamBody(uid, body, await this.thingProjectsOf(systemId));
+    const r = await this.request('POST', `${V}/Things(${systemId})/${kind}`, made);
+    this.remember(key, kind, { '@iot.id': ModelApi.located(r.headers), properties: made.properties });
     return key;
   }
 
-  async createControlstream(systemId: string, body: Record<string, any>): Promise<string> {
+  /** A TaskingCapability (`name`, `inputName`, `schema`: its parameters), and its Thing's `status` Datastream. */
+  async createControlstream(systemId: number, body: Record<string, any>): Promise<string> {
     const uid = this.uidOf(systemId);
     const name = body.inputName || 'settings';
     const key = `${uid}|${name}`;
-    const made = { name: body.name ?? name, inputName: name, schema: { commandFormat: 'application/json', parametersSchema: body.schema } };
-    this.made.set(key, { kind: 'controlstreams', uid, body: made });
-    this.ids.set(key, ModelApi.located((await this.request('POST', `/systems/${systemId}/controlstreams`, made)).headers));
+    this.made.set(key, { what: 'capability', uid, body });
+    await this.createDatastream(systemId, { name: `Task status · ${uid}`, outputName: 'status', schema: master(statusJson) });
+    if ((await this.findControlstream(uid, name)) !== null) return key;
+    const made = { name: body.name ?? name, description: body.description || (body.name ?? name), taskingParameters: body.schema,
+      properties: { inputName: name },
+      Actuator: { name: `${this.model} actuator`, description: `What carries out ${uid}'s tasks`, encodingType: 'text/plain', metadata: uid,
+        Projects: await this.thingProjectsOf(systemId) } };
+    const r = await this.request('POST', `${V}/Things(${systemId})/TaskingCapabilities`, made);
+    this.ids.set(key, ['TaskingCapabilities', ModelApi.located(r.headers)]);
     return key;
   }
 
-  private async id(key: string): Promise<string> {
+  private async id(key: string): Promise<Ref> {
     if (!this.ids.has(key)) {
       const m = this.made.get(key);
       if (m) {
         const sid = await this.findSystem(m.uid);
-        if (sid === null) throw new NotFound(`system ${m.uid} is not there`);
-        this.ids.set(key, ModelApi.located((await this.request('POST', `/systems/${sid}/${m.kind}`, m.body)).headers));
+        if (sid === null) throw new NotFound(`Thing ${m.uid} is not there`);
+        if (m.what === 'stream') await this.createDatastream(sid, m.body);
+        else await this.createControlstream(sid, m.body);
       } else {
         const i = key.indexOf('|');
         const uid = key.slice(0, i);
@@ -273,7 +380,7 @@ export class ModelApi {
     return this.ids.get(key)!;
   }
 
-  private async on<T>(key: string, call: (id: string) => Promise<T>): Promise<T> {
+  private async on<T>(key: string, call: (ref: Ref) => Promise<T>): Promise<T> {
     try {
       return await call(await this.id(key));
     } catch (e) {
@@ -284,109 +391,139 @@ export class ModelApi {
     }
   }
 
-  /** field -> SWE type of a datastream, as served. */
+  private async typesOf(ref: Ref): Promise<Map<string, string>> {
+    const k = `${ref[0]}(${ref[1]})`;
+    if (!this.types.has(k)) this.remember('', ref[0], await this.get(`${V}/${k}`));
+    return this.types.get(k) ?? new Map();
+  }
+
+  /** field -> SWE type of a datastream, as served (its record, without time). */
   async schema(key: string): Promise<Map<string, string>> {
-    return this.on(key, async (ds) => {
-      if (!this.types.has(ds)) {
-        const rec = (await this.get(`/datastreams/${ds}/schema?obsFormat=${SWE}`)).recordSchema;
-        this.types.set(ds, new Map(rec.fields.map((f: any) => [f.name, f.type])));
-      }
-      return this.types.get(ds)!;
-    });
+    return this.on(key, (ref) => this.typesOf(ref));
   }
 
   // --- observations --------------------------------------------------------------------------------
-  /** Observations with t0 <= time <= t1 as columns; "NaN" becomes NaN. f=application/swe+json, paged by offset (§9.1). */
+  private columns(rows: Record<string, any>[], types: Map<string, string>, fields: string[] | null): Cols {
+    const cols: Cols = { t: Float64Array.from(rows, (r) => this.time(r.time)) };
+    for (const [n, ty] of types) {
+      if (n === 'time' || (fields !== null && !fields.includes(n))) continue;
+      if (ty === 'Time') cols[n] = Float64Array.from(rows, (r) => (typeof r[n] === 'string' ? this.time(r[n]) : NaN));
+      else if (NUMERIC.has(ty)) cols[n] = Float64Array.from(rows, (r) => (r[n] === null || r[n] === undefined ? NaN : Number(r[n])));
+      else cols[n] = rows.map((r) => r[n] ?? null);
+    }
+    return cols;
+  }
+
+  /** dataArray rows [phenomenonTime, result] as records {time, field...}. */
+  private records(ref: Ref, types: Map<string, string>, rows: [string, unknown][]): Record<string, any>[] {
+    const names = [...types.keys()];
+    return rows.map(([t, res]) => {
+      const r: Record<string, any> = ref[0] === 'MultiDatastreams'
+        ? Object.fromEntries(names.map((n, i) => [n, ((res as unknown[]) ?? [])[i]]))
+        : res && typeof res === 'object' ? { ...(res as object) } : {};
+      r.time = String(t).split('/')[0];
+      return r;
+    });
+  }
+
+  /** Every observation a query names, as records, following @iot.nextLink. */
+  private async observations(ref: Ref, query: string): Promise<Record<string, any>[]> {
+    const types = await this.typesOf(ref);
+    let path: string | null = `${V}/${ref[0]}(${ref[1]})/Observations?$resultFormat=dataArray&$select=phenomenonTime,result&$top=${PAGE}&${query}`;
+    const rows: [string, unknown][] = [];
+    while (path) {
+      const doc: any = await this.get(path);
+      for (const block of doc.value ?? []) for (const r of block.dataArray ?? []) rows.push(r);
+      path = relative(doc['@iot.nextLink']);
+    }
+    return this.records(ref, types, rows);
+  }
+
+  /** Observations with t0 <= time <= t1 as columns; null becomes NaN. */
   async read(key: string, t0: number, t1: number, fields: string[] | null = null): Promise<Cols> {
     const lo = Math.ceil(t0);
     const hi = Math.floor(t1);
-    return this.on(key, async (ds) => {
-      const types = await this.schema(key);
-      let rows: Record<string, any>[] = [];
-      if (hi >= lo) {
-        for (let offset = 0; ; offset += PAGE) {
-          const page = await this.get(`/datastreams/${ds}/observations?f=${SWE}&phenomenonTime=${this.iso(lo)}/${this.iso(hi)}&limit=${PAGE}&offset=${offset}`);
-          rows = rows.length ? rows.concat(page) : page;
-          if (page.length < PAGE) break;
-        }
-      }
-      const cols: Cols = { t: Float64Array.from(rows, (r) => this.time(r.time)) };
-      for (const [n, ty] of types) {
-        if (n === 'time' || (fields !== null && !fields.includes(n))) continue;
-        if (ty === 'Time') cols[n] = Float64Array.from(rows, (r) => (typeof r[n] === 'string' && r[n] !== 'NaN' ? this.time(r[n]) : NaN));
-        else if (NUMERIC.has(ty)) cols[n] = Float64Array.from(rows, (r) => (r[n] === null || r[n] === undefined || r[n] === 'NaN' ? NaN : Number(r[n])));
-        else cols[n] = rows.map((r) => r[n] ?? null);
-      }
-      return cols;
+    return this.on(key, async (ref) => {
+      const types = await this.typesOf(ref);
+      if (hi < lo) return this.columns([], types, fields);
+      const rows = await this.observations(ref, `$filter=phenomenonTime%20ge%20${this.iso(lo)}%20and%20phenomenonTime%20le%20${this.iso(hi)}&$orderby=phenomenonTime%20asc`);
+      return this.columns(rows, types, fields);
     });
   }
 
-  /** The last observation inserted (resultTime=latest), as a record. */
+  /** The last observation made (the highest id), as a record. */
   async latest(key: string): Promise<Record<string, any> | null> {
-    return this.on(key, async (ds) => {
-      const rows = await this.get(`/datastreams/${ds}/observations?f=${SWE}&resultTime=latest`);
-      return rows.length ? rows[rows.length - 1] : null;
+    return this.on(key, async (ref) => {
+      const types = await this.typesOf(ref);
+      const doc = await this.get(`${V}/${ref[0]}(${ref[1]})/Observations?$resultFormat=dataArray&$select=phenomenonTime,result&$orderby=id%20desc&$top=1`);
+      const rows = (doc.value ?? []).flatMap((b: any) => b.dataArray ?? []);
+      return rows.length ? this.records(ref, types, rows)[0] : null;
     });
   }
 
-  /** Every observation of a datastream, as records, paged by offset. */
+  /** Every observation, as records, in the order made. */
   async all(key: string): Promise<Record<string, any>[]> {
-    return this.on(key, async (ds) => {
-      let rows: Record<string, any>[] = [];
-      for (let offset = 0; ; offset += PAGE) {
-        const page = await this.get(`/datastreams/${ds}/observations?f=${SWE}&limit=${PAGE}&offset=${offset}`);
-        rows = rows.length ? rows.concat(page) : page;
-        if (page.length < PAGE) return rows;
-      }
-    });
+    return this.on(key, (ref) => this.observations(ref, '$orderby=id%20asc'));
   }
 
-  /** ONE observation per POST (§9.1). `row` has `t` (seconds) or `time` (ISO). */
+  private result(ref: Ref, types: Map<string, string>, row: Record<string, unknown>): unknown {
+    if (ref[0] === 'MultiDatastreams') return [...types].map(([k, ty]) => jsonValue(ty, row[k], (x) => this.iso(x)));
+    return Object.fromEntries([...types].filter(([k]) => k in row).map(([k, ty]) => [k, jsonValue(ty, row[k], (x) => this.iso(x))]));
+  }
+
+  /** One observation. `row` has `t` (seconds) or `time` (ISO). */
   async publish(key: string, row: Record<string, unknown>): Promise<void> {
-    return this.on(key, async (ds) => {
-      const types = this.types.get(ds) ?? (await this.schema(key));
+    return this.on(key, async (ref) => {
+      const types = await this.typesOf(ref);
       const t = row.time ?? row.t;
-      const obs: Record<string, unknown> = { time: typeof t === 'string' ? t : this.iso(Number(t)) };
-      // In the schema's order: OpenSensorHub reads a SWE JSON record field by field, in order (D-346).
-      for (const [k, ty] of types) {
-        if (k === 't' || k === 'time' || !(k in row)) continue;
-        obs[k] = jsonValue(ty, row[k], (x) => this.iso(x));
-      }
-      await this.request('POST', `/datastreams/${ds}/observations`, obs, 'application/swe+json');
+      const obs = { phenomenonTime: typeof t === 'string' ? t : this.iso(Number(t)), result: this.result(ref, types, row),
+        FeatureOfInterest: { '@iot.id': await this.feature() } };
+      await this.request('POST', `${V}/${ref[0]}(${ref[1]})/Observations`, obs);
     });
   }
 
-  /** Columns as observations, one POST each, a few in flight at once. Returns how many. */
+  /** Columns as observations, BATCH to a CreateObservations request. Returns how many. */
   async publishMany(key: string, cols: Record<string, unknown>): Promise<number> {
     const t = cols.t as ArrayLike<number>;
     const names = Object.keys(cols).filter((k) => k !== 't');
-    const rows: Record<string, unknown>[] = [];
-    for (let i = 0; i < t.length; i++) {
-      const r: Record<string, unknown> = { t: t[i] };
-      for (const k of names) r[k] = (cols[k] as ArrayLike<unknown>)[i];
-      rows.push(r);
-    }
-    for (let i = 0; i < rows.length; i += IN_FLIGHT) await Promise.all(rows.slice(i, i + IN_FLIGHT).map((r) => this.publish(key, r)));
-    return rows.length;
+    return this.on(key, async (ref) => {
+      const types = await this.typesOf(ref);
+      const fid = await this.feature();
+      const rows: unknown[][] = [];
+      for (let i = 0; i < t.length; i++) {
+        const r: Record<string, unknown> = {};
+        for (const k of names) r[k] = (cols[k] as ArrayLike<unknown>)[i];
+        rows.push([this.iso(t[i]), this.result(ref, types, r), fid]);
+      }
+      const target = ref[0] === 'MultiDatastreams' ? 'MultiDatastream' : 'Datastream';
+      for (let a = 0; a < rows.length; a += BATCH) {
+        const r = await this.request('POST', `${V}/CreateObservations`, [{ [target]: { '@iot.id': ref[1] },
+          components: ['phenomenonTime', 'result', 'FeatureOfInterest/id'], dataArray: rows.slice(a, a + BATCH) }]);
+        if ((JSON.parse(r.text) as unknown[]).some((x) => x === 'error')) throw new Refused(`CreateObservations on ${key}: a row was refused`);
+      }
+      return rows.length;
+    });
   }
 
-  // --- commands (FR-27): pushed, validated by the receiver ---------------------------------------------
+  // --- tasks (FR-27): over MQTT, validated by the receiver ---------------------------------------------
   /**
-   * Hold a push subscription on the internal endpoint (§9.2, D-223); resubscribe after any unreachability.
-   * `onOpen(false)` when it opens, `onOpen(true)` when it ends. Never returns.
+   * Hold a subscription to the capability's MQTT topic (§9.2); resubscribe after any unreachability. Each Task reaches
+   * `onCommand` as {id, parameters, key}. `onOpen(false)` when it opens, `onOpen(true)` when it ends. Never returns.
    */
   async subscribe(csKey: string, onCommand: (cmd: Command) => Promise<void>, onOpen?: (closed: boolean) => void): Promise<void> {
     for (;;) {
       try {
-        const cs = await this.id(csKey);
-        const res = await this.raw('GET', `/controlstreams/${cs}/commands?subscribe=1`, undefined, 'application/json', true);
+        const ref = await this.id(csKey);
+        // Subscribing is part of registering: counted, not drawn (§2); the Tasks published on it are drawn.
+        const res = await this.raw('GET', `/mqtt?topic=${encodeURIComponent(`v1.1/TaskingCapabilities(${ref[1]})/Tasks`)}`, undefined, true);
         if (res.status !== 200 || !res.stream) throw res.status === 404 ? new NotFound(`subscribe: ${res.status}`) : new Refused(`subscribe: ${res.status}`);
         onOpen?.(false);
         const queue: Command[] = [];
         let wake: (() => void) | null = null;
         let ended = false;
         const reader = new LineReader((line) => {
-          queue.push(JSON.parse(line));
+          const task = JSON.parse(line);
+          queue.push({ id: task['@iot.id'], parameters: task.taskingParameters ?? {}, key: csKey });
           wake?.();
         });
         res.stream.attach({ chunk: (b) => reader.push(b), end: () => { ended = true; wake?.(); } });
@@ -404,29 +541,36 @@ export class ModelApi {
     }
   }
 
-  async commandStatus(csKey: string, cmdId: string, status: string, message = ''): Promise<void> {
-    await this.on(csKey, (cs) => this.request('POST', `/controlstreams/${cs}/status`, { 'command@id': cmdId, statusCode: status, ...(message ? { message } : {}) }));
+  static statusKey(csKey: string): string {
+    return csKey.slice(0, csKey.indexOf('|')) + '|status';
   }
 
-  /** A command's outcome, as a sender reads it: its latest status report other than PENDING (D-199). */
-  async commandOutcome(csKey: string, cmdId: string): Promise<Record<string, any> | null> {
-    return this.on(csKey, async (cs) => commandOutcome((await this.get(`/controlstreams/${cs}/status?limit=100000`)).items ?? [], cmdId));
+  /** A status report on a Task: an observation on the `status` Datastream of the capability's Thing. */
+  async commandStatus(csKey: string, taskId: number, status: string, message = ''): Promise<void> {
+    await this.publish(ModelApi.statusKey(csKey), { t: this.real(), task: taskId, code: status, message });
+  }
+
+  /** Create a Task on a capability (what a client does to command a receiver). */
+  async sendTask(csKey: string, parameters: Record<string, unknown>): Promise<number> {
+    return this.on(csKey, async (ref) => ModelApi.located((await this.request('POST', `${V}/TaskingCapabilities(${ref[1]})/Tasks`, { taskingParameters: parameters })).headers));
+  }
+
+  /** A Task's outcome, as a sender reads it: its latest status report, {task, code, message}. */
+  async commandOutcome(csKey: string, taskId: number): Promise<Record<string, any> | null> {
+    return this.on(ModelApi.statusKey(csKey), async (ref) => {
+      const rows = await this.observations(ref, `$filter=result/task%20eq%20${Math.trunc(taskId)}&$orderby=id%20desc`);
+      return rows[0] ?? null;
+    });
   }
 
   // --- the importer's catalogue (§7) -------------------------------------------------------------
   /** The catalogue folded per file: the latest observation for each file is its current status (§7). Empty with no importer. */
   async catalogue(): Promise<Record<string, any>[]> {
     const key = URN + 'importer|catalogue';
-    if ((await this.find(URN + 'importer', 'catalogue')) === null) return [];
-    return this.on(key, async (ds) => {
-      const latest = new Map<string, Record<string, any>>();
-      for (let offset = 0; ; offset += PAGE) {
-        const page = await this.get(`/datastreams/${ds}/observations?f=${SWE}&limit=${PAGE}&offset=${offset}`);
-        for (const r of page) latest.set(r.file, r);
-        if (page.length < PAGE) break;
-      }
-      return [...latest.values()];
-    });
+    if (!this.ids.has(key) && (await this.find(URN + 'importer', 'catalogue')) === null) return [];
+    const latest = new Map<string, Record<string, any>>();
+    for (const r of await this.all(key)) latest.set(r.file, r);
+    return [...latest.values()];
   }
 
   /**
@@ -434,10 +578,11 @@ export class ModelApi {
    * were imported, with their start and end (Unix seconds).
    */
   async datasets(): Promise<Dataset[]> {
-    if ((await this.find(URN + 'importer', 'catalogue')) === null) return [];
+    const key = URN + 'importer|catalogue';
+    if (!this.ids.has(key) && (await this.find(URN + 'importer', 'catalogue')) === null) return [];
     const order: string[] = [];
     const current = new Map<string, Record<string, any>>();
-    for (const r of await this.all(URN + 'importer|catalogue')) {
+    for (const r of await this.all(key)) {
       const d = r.dataset;
       if (d && DATASET_STATUSES.includes(r.status) && r.start && r.end) {
         if (!current.has(d)) order.push(d);
@@ -461,8 +606,6 @@ export class ModelApi {
 export const DATASET_STATUSES = ['imported', 'changed', 'superseded'];
 export const SENSORS = ['bow', 'stern'];
 export const DC = URN + 'process:data-cleanse';
-/** The roles that include emissions (accounts.ts). */
-export const CO2_ROLES = new Set(['owner', 'viewer-emissions', 'service']);
 const DECILE = 10; // a runs entry every 10 %
 /** The longest cleaned block (Data cleanse's window). */
 export const BLOCK_MAX_S = 3600;
@@ -581,15 +724,18 @@ export abstract class Model {
   window: number | null = 60;
   usesCo2 = false;
   restrictedRuns = false;
+  /** The same capability on its restricted Thing too: Tasks naming CO₂ go there (FR-112a). */
+  restrictedControl = false;
   /** [inputName, master record] of its control stream. */
   control: [string, DataRecord] | null = null;
   defaults: Record<string, any> = {};
   runsMaster: DataRecord | null = null;
   readsCleanse = true;
   settings: Record<string, any> = {};
-  system = '';
-  restricted: string | null = null;
+  system = 0;
+  restricted: number | null = null;
   controlKey: string | null = null;
+  restrictedKey: string | null = null;
 
   get uid(): string {
     return `${URN}process:${this.id}`;
@@ -605,10 +751,16 @@ export abstract class Model {
     if (!Object.keys(this.settings).length) this.settings = { ...this.defaults };
     this.system = await api.createSystem(this.systemBody(), URN + 'process:models');
     this.restricted = this.usesCo2 ? await api.createSystem(this.systemBody(true), this.uid) : null;
-    this.controlKey = null;
+    this.controlKey = this.restrictedKey = null;
     if (this.control) {
       const [name, rec] = this.control;
       this.controlKey = await api.createControlstream(this.system, { name: rec.label, inputName: name, schema: M.record(rec.label, rec.fields) });
+      if (this.restricted !== null && this.restrictedControl) {
+        // A Task carries no sender in SensorThings: who may ask for CO₂ is who may task this capability, in the
+        // model's private Project (FR-112a).
+        this.restrictedKey = await api.createControlstream(this.restricted, { name: `${rec.label} (CO₂ sources)`, inputName: name,
+          schema: M.record(rec.label, rec.fields) });
+      }
     }
   }
 
@@ -624,7 +776,7 @@ export abstract class Model {
     if (!(await this.outputs(api, ds))) return false;
     const rec = this.runsRecord();
     await api.createDatastream(this.system, { name: `${this.label} runs · ${ds.id}`, outputName: `runs__${ds.id}`, schema: rec });
-    if (this.restricted && this.restrictedRuns) {
+    if (this.restricted !== null && this.restrictedRuns) {
       await api.createDatastream(this.restricted, { name: `${this.label} runs · ${ds.id} (restricted)`, outputName: `runs__${ds.id}`, schema: rec });
     }
     return true;
@@ -766,6 +918,7 @@ export class Runner {
     if (m.controlKey && !this.subscribing) {
       this.subscribing = true;
       void api.subscribe(m.controlKey, this.onCommand, this.onOpen);
+      if (m.restrictedKey) void api.subscribe(m.restrictedKey, this.onCommand);
     } else if (!m.controlKey) this.subscribed = true;
   }
 
@@ -784,7 +937,8 @@ export class Runner {
 
   private onCommand = async (cmd: Command): Promise<void> => {
     const { api, model: m } = this;
-    const key = m.controlKey!;
+    const key = cmd.key ?? m.controlKey!;
+    cmd.restricted = key === m.restrictedKey;
     this.handling += 1;
     try {
       try {
@@ -804,7 +958,7 @@ export class Runner {
         const runs: Run[] = [];
         for (const ds of targets) {
           if (every) this.queue = this.queue.filter((x) => x.ds.id !== ds.id || x.command !== null);
-          runs.push(this.newRun(ds, req.settings, req.restricted ?? false, req.start ?? null, req.end ?? null, cmd.id));
+          runs.push(this.newRun(ds, req.settings, req.restricted ?? false, req.start ?? null, req.end ?? null, String(cmd.id)));
         }
         this.queue.unshift(...runs);
         await api.commandStatus(key, cmd.id, 'COMPLETED', `new run${runs.length !== 1 ? 's' : ''}: ${runs.map((r) => r.id).join(', ') || 'none'}`);
@@ -840,7 +994,7 @@ export class Runner {
   private async entries(ds: string): Promise<Record<string, any>[]> {
     const m = this.model;
     const out: Record<string, any>[] = [];
-    for (const restricted of m.restricted && m.restrictedRuns ? [false, true] : [false]) {
+    for (const restricted of m.restricted !== null && m.restrictedRuns ? [false, true] : [false]) {
       try {
         out.push(...(await this.api.all(m.runsKey(ds, restricted))));
       } catch (e) {

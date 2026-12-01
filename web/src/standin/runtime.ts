@@ -4,16 +4,16 @@
 // (FR-51). Free of DOM, worker and Node globals: it runs in the stand-in worker and, for the
 // contract suite, in Node (PR-04).
 //
-// The server behaves as a configured stock OpenSensorHub (docs/v4-interfaces.md §9): accounts and
-// roles, commands pushed to subscribers, no 503 and no instance identifier. The CSV importer is a
+// The server behaves as a configured FROST-Server (docs/v4-interfaces.md §9): accounts and
+// Projects, Tasks published on MQTT topics, no 503 and no instance identifier. The CSV importer is a
 // module of the data server (importer.ts): at each server start it registers and lists the data
 // folder, and at the first start of a page load imports Mission A silently (FR-15); only then does
 // the server answer. Reset instance (FR-50a) deletes the whole store and starts the server again,
 // empty. There is no simulation clock, world or logger: the 4.1 remnants are retired (plan Phase 8,
 // D-320).
 import { Accounts } from './accounts';
-import { Api, HttpRequest, HttpResponse } from './api';
-import { URN } from './constants';
+import { Access, Api, HttpRequest, HttpResponse } from './api';
+import { SIM_EPOCH_UNIX, URN } from './constants';
 import { CATALOGUE, Offering } from './fields';
 import { DataCleanse } from './models/dataCleanse';
 import { Model, ModelApi, Runner } from './models/csmodel';
@@ -22,7 +22,7 @@ import { Analysis } from './models/analysis';
 import type { Folder } from './folder';
 import { Gate } from './gate';
 import { EMPTY_FOLDER, Importer } from './importer';
-import { ControlstreamRec, Hub, StatusReport, Store } from './resources';
+import { Hub, Store, SystemRec } from './resources';
 import { Server } from './server';
 import { Tap } from './tap';
 
@@ -95,7 +95,7 @@ export class Runtime {
   readonly tap: Tap;
   store = new Store(); // created resources and their observations: they outlive restarts (D-11), not Reset instance
   readonly accounts = new Accounts(); // the server's accounts and user-to-role assignment (§9.3)
-  readonly hub = new Hub(); // push subscriptions (§9.2)
+  readonly hub = new Hub(); // MQTT subscriptions (§9.2)
   readonly phases = new Map<string, { label: string; phase?: string; detail?: string }>(); // what each model says of itself
   readonly api: Api;
   readonly models: LocalModels;
@@ -104,8 +104,8 @@ export class Runtime {
   server: Server | null = null;
   serverStarts = 0;
   down = false;
-  /** How long a command's POST is held before it is answered, in real seconds (§9.1). */
-  holdS = 5;
+  /** Unused with SensorThings: a Task's POST is answered at once (kept for the hosts' calls). */
+  holdS = 0;
   /** The CSV importer, a module of the data server (§7). */
   readonly importer: Importer;
   /** Mission A is imported silently once per page load, only when asked (D-366: `?mission-a`, for tests); not again
@@ -224,31 +224,38 @@ export class Runtime {
     return this.api.handle(req);
   }
 
-  // --- commands: pushed to subscribers (§9.1, §9.2) ------------------------------------------------
-  push(cs: ControlstreamRec, cmd: Record<string, unknown>): number {
-    const subs = this.hub.subscribers(cs.id);
-    for (const s of subs) {
-      const who = s.account.component === 'models' || s.account.component === 'importer' ? s.account.component : 'client';
-      const p = Object.entries(cmd.parameters as Record<string, unknown>).map(([k, v]) => `${k}=${v}`).join(', ');
-      // Held (D-362): the command waits in the server, and is written to the stream, and captured, when let go.
-      this.gate.after(() => {
-        this.tap.emit('server', who, 'K', `${s.model ? s.model + ': ' : ''}push: ${p}`.slice(0, 120), cmd, { model: s.model ?? undefined, push: true });
-        s.put(cmd);
-      });
+  // --- MQTT: what is published goes to every subscriber that may read it (§9.2) ----------------------------
+  /**
+   * Write a message to every subscription to its topic, as FROST's broker does with auth.mqtt.fineGrainedAuth: only to
+   * a subscriber who may read the Thing it is about. A Task is captured as it is written (K, pushed). Held (D-362):
+   * the message waits in the server, and is written, and captured, when let go.
+   */
+  publish(topic: string, message: Record<string, unknown>, thing: SystemRec | null = null,
+    task: { parameters: Record<string, unknown> } | null = null): number {
+    let n = 0;
+    for (const s of this.hub.subscribers(topic)) {
+      if (thing && !new Access(this.store, s.account).reads(thing)) continue;
+      const write = () => {
+        if (task) {
+          const who = s.account.component === 'models' || s.account.component === 'importer' ? s.account.component : 'client';
+          const p = Object.entries(task.parameters).map(([k, v]) => `${k}=${v}`).join(', ');
+          this.tap.emit('server', who, 'K', `${s.model ? s.model + ': ' : ''}MQTT: ${p}`.slice(0, 120), message,
+            { model: s.model ?? undefined, push: true });
+        }
+        s.put(message);
+      };
+      if (task) this.gate.after(write);
+      else write();
+      n += 1;
     }
-    return subs.length;
+    return n;
   }
 
-  commandStatus(cmdId: string, code: string, message = ''): StatusReport {
-    const cmd = this.store.commands.get(cmdId)!;
-    const report: StatusReport = { id: this.store.ids.next('status'), 'command@id': cmdId, statusCode: code,
-      reportTime: new Date(Math.round(this.real() * 1000)).toISOString() };
-    if (message) report.message = message;
-    cmd.status.push(report);
-    const list = this.store.statusReports.get(cmd['controlstream@id']) ?? [];
-    list.push(report);
-    this.store.statusReports.set(cmd['controlstream@id'], list);
-    return report;
+  /** A receiver inside the server (the importer) reports a Task's status: an observation on its status Datastream. */
+  report(receiver: SystemRec, taskId: number, code: string, message = ''): void {
+    const d = [...this.store.datastreams.values()].find((x) => x.system === receiver.id && x.outputName === 'status');
+    if (!d) return;
+    this.store.appendRow(d, this.real() - SIM_EPOCH_UNIX, { task: taskId, code, message });
   }
 
   // --- server lifecycle (FR-47, FR-49) ------------------------------------------------------
@@ -293,7 +300,7 @@ export class Runtime {
    * A model's runs (FR-35b, interfaces §13.4; runtime._runs), god's-eye: the latest entry of each run in its runs logs,
    * the restricted one included.
    */
-  private runs(systems: Set<string>): { dataset: string; run_id: string; status: string; pct: number | null }[] {
+  private runs(systems: Set<number>): { dataset: string; run_id: string; status: string; pct: number | null }[] {
     const out = new Map<string, { dataset: string; run_id: string; status: string; pct: number | null }>();
     for (const d of this.store.datastreams.values()) {
       if (!systems.has(d.system) || d.replaced || !d.outputName.startsWith('runs__') || !d.series.length) continue;
@@ -320,10 +327,14 @@ export class Runtime {
     }));
     const pending = fields.some((r) => r.published_now !== r.published_next_start)
       || (this.server !== null && this.server.lieAboutProfile !== this.lieAboutProfile);
-    const home = this.store.systemByUid(URN + 'process:models');
-    const models = [...this.store.systems.values()].filter((s) => home && s.parent === home.id).map((s) => {
+    const seen = new Set<string>();
+    const models = [...this.store.systems.values()].filter((s) => {
+      if (s.parent !== URN + 'process:models' || seen.has(s.uid)) return false;
+      seen.add(s.uid);
+      return true;
+    }).map((s) => {
       const id = s.uid.split(':').pop()!;
-      const mine = new Set([...this.store.systems.values()].filter((x) => x.id === s.id || x.parent === s.id).map((x) => x.id));
+      const mine = new Set([...this.store.systems.values()].filter((x) => x.uid === s.uid || x.uid === s.uid + ':restricted').map((x) => x.id));
       return { id, label: s.label, ...(this.phases.get(id) ?? {}),
         datastreams: [...this.store.datastreams.values()].filter((d) => mine.has(d.system) && !d.replaced).map((d) => d.outputName),
         runs: this.runs(mine) };

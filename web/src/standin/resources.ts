@@ -1,44 +1,44 @@
-// The data server's store of resources (backend/barge/store.py): systems, datastreams, control
-// streams, commands and status reports. Like OpenSensorHub's database it outlives a server restart.
-// Identifiers are opaque (four base-32 characters, like OpenSensorHub's `040g`): nobody may rely on
-// them; clients find everything by uniqueId and outputName (docs/v4-interfaces.md §6, §9.1).
+// The data server's store of entities (backend/barge/store.py): Things, Projects, (Multi)Datastreams,
+// TaskingCapabilities, Tasks. Like FROST-Server's database it outlives a server restart (D-11). Identifiers are
+// integers, one sequence per entity type as FROST's are: nobody may rely on them; clients find everything by
+// properties/uid and properties/outputName (docs/v4-interfaces.md §6, §9.1).
 //
-// Every datastream's observations are kept here. The CSV importer writes its datasets in bulk
-// (`appendCols`, FR-20a). Each
-// resource carries its `owner`, for the permission checks of §9.3, which are the server's own.
-import type { PushStream } from './stream';
+// Internally a Thing is still a *system*, a Datastream or MultiDatastream a *datastream* (its `kind`: `ds` has one
+// JSON result per observation, `md` an array in its fields' order), a TaskingCapability a *control stream* and a
+// Task a *command*, as in the Python reference. Each observation has an insertion sequence, its @iot.id.
 import type { Account } from './accounts';
+import type { PushStream } from './stream';
 import type { Component, DataRecord } from './swe';
 
 export const NUMERIC = new Set(['Quantity', 'Count', 'Boolean']);
-const B32 = '0123456789abcdefghijklmnopqrstuv';
+export const URN_PREFIX = 'urn:x-barge:';
 
 export type Col = Float64Array | unknown[];
 /** Columns of observations: `t` (simulated seconds) and one column per field. */
 export type Cols = { t: Float64Array } & Record<string, Col>;
 
-function b32(n: number): string {
-  return [3, 2, 1, 0].map((i) => B32[(n >> (5 * i)) & 31]).join('');
-}
-
-/** Opaque, deterministic identifiers: a scrambled counter per kind (store.Ids). */
+/** Integer identifiers, a counter per entity type. They keep counting across Reset instance (store.Ids). */
 export class Ids {
   private n = new Map<string, number>();
-  private static readonly OFFSET: Record<string, number> = { system: 4, datastream: 9001, controlstream: 17011, command: 23023, status: 29021 };
 
-  next(kind: string): string {
+  next(kind: string): number {
     const k = (this.n.get(kind) ?? 0) + 1;
     this.n.set(kind, k);
-    return b32((k * 7919 + (Ids.OFFSET[kind] ?? 0)) % 32 ** 4);
+    return k;
   }
+}
+
+/** A log is a Datastream with one JSON result per observation; everything else a MultiDatastream (store.log_output). */
+export function logOutput(output: string): boolean {
+  return ['catalogue', 'status', 'data-of-interest'].includes(output) || output.startsWith('runs__');
 }
 
 /** Observations of one stored datastream, kept in phenomenon-time order (store.Series). */
 export class Series {
   readonly types = new Map<string, string>();
-  private t: number[] = [];
-  private seq: number[] = [];
-  private cols = new Map<string, unknown[]>();
+  t: number[] = [];
+  seq: number[] = [];
+  readonly cols = new Map<string, unknown[]>();
 
   constructor(fields: Component[]) {
     for (const f of fields) if (f.name !== 'time') this.types.set(f.name, f.type);
@@ -133,22 +133,42 @@ export class Series {
   }
 }
 
+export interface ProjectRec {
+  id: number;
+  name: string;
+  public: boolean;
+  description: string;
+}
+
+export interface FeatureRec {
+  id: number;
+  uid: string;
+  name: string;
+  description: string;
+  projects: number[];
+}
+
 export interface SystemRec {
-  id: string;
+  id: number;
   uid: string;
   label: string;
   description: string;
   feature: string;
   asset: string;
+  /** The parent's uid (flat Things, the parent in properties). */
   parent: string | null;
   owner: string | null;
+  projects: number[];
+  properties: Record<string, unknown>;
 }
 
 export interface DatastreamRec {
-  id: string;
-  system: string;
+  id: number;
+  kind: 'ds' | 'md';
+  system: number;
   outputName: string;
   name: string;
+  description: string;
   schema: DataRecord;
   owner: string | null;
   series: Series;
@@ -156,121 +176,143 @@ export interface DatastreamRec {
 }
 
 export interface ControlstreamRec {
-  id: string;
-  system: string;
+  id: number;
+  system: number;
   inputName: string;
   name: string;
+  description: string;
   schema: DataRecord;
   owner: string | null;
   replaced: boolean;
 }
 
-export interface StatusReport {
-  id: string;
-  'command@id': string;
-  statusCode: string;
-  reportTime: string;
-  message?: string;
-}
-
 export interface CommandRec {
-  id: string;
-  'controlstream@id': string;
-  issueTime: string;
+  id: number;
+  'controlstream@id': number;
+  creationTime: string;
   parameters: Record<string, unknown>;
   sender: string;
-  status: StatusReport[];
 }
 
-const sameSchema = (a: DataRecord, b: DataRecord) =>
-  a.fields.length === b.fields.length && a.fields.every((f, i) => f.name === b.fields[i].name && f.type === b.fields[i].type);
-
-/** Created resources. Everything is kept across restarts. */
+/** Created entities. Everything is kept across restarts; Reset instance makes a new store that keeps counting
+ * identifiers, so that none is reused for something else (FR-50a). */
 export class Store {
-  /** Reset instance makes a new store that keeps counting identifiers, so that none is reused (FR-50a). */
   constructor(readonly ids: Ids = new Ids()) {}
 
-  readonly systems = new Map<string, SystemRec>();
-  readonly datastreams = new Map<string, DatastreamRec>();
-  readonly controlstreams = new Map<string, ControlstreamRec>();
-  readonly commands = new Map<string, CommandRec>();
-  readonly statusReports = new Map<string, StatusReport[]>();
+  readonly projects = new Map<number, ProjectRec>();
+  readonly systems = new Map<number, SystemRec>();
+  readonly features = new Map<number, FeatureRec>();
+  readonly datastreams = new Map<number, DatastreamRec>();
+  readonly controlstreams = new Map<number, ControlstreamRec>();
+  readonly commands = new Map<number, CommandRec>();
   private seq = 0;
 
+  // --- projects (the Projects plugin, §9.3) ---
+  addProject(name: string, isPublic: boolean, description = ''): ProjectRec {
+    const old = this.projectByName(name);
+    if (old) return old;
+    const p: ProjectRec = { id: this.ids.next('project'), name, public: isPublic, description };
+    this.projects.set(p.id, p);
+    return p;
+  }
+
+  projectByName(name: string): ProjectRec | null {
+    for (const p of this.projects.values()) if (p.name === name) return p;
+    return null;
+  }
+
+  addFeature(uid: string, name: string, description = '', projects: number[] = []): FeatureRec {
+    for (const f of this.features.values()) if (f.uid === uid) return f;
+    const f: FeatureRec = { id: this.ids.next('feature'), uid, name, description, projects: [...projects] };
+    this.features.set(f.id, f);
+    return f;
+  }
+
+  // --- systems ---
+  /** The first Thing with this properties/uid (SensorThings keeps it unique only by clients looking up first). */
   systemByUid(uid: string): SystemRec | null {
     for (const s of this.systems.values()) if (s.uid === uid) return s;
     return null;
   }
 
-  /** The system with this uniqueId: [system, created]. Creating what exists is not an error (§9.1). */
+  /** Inside the server: the Thing with this uid, made if it is not there: [system, created]. */
   addSystem(uid: string, label: string, description = '', feature = 'http://www.w3.org/ns/sosa/System', asset = 'Equipment',
-    parent: string | null = null, owner: string | null = null): [SystemRec, boolean] {
+    parent: string | null = null, owner: string | null = null, projects: number[] = [],
+    properties: Record<string, unknown> = {}): [SystemRec, boolean] {
     const old = this.systemByUid(uid);
     if (old) return [old, false];
-    const s: SystemRec = { id: this.ids.next('system'), uid, label, description, feature, asset, parent, owner };
-    this.systems.set(s.id, s);
-    return [s, true];
+    return [this.createSystem(uid, label, description, feature, asset, parent, owner, projects, properties), true];
   }
 
-  /** A system and its ancestors, nearest first. */
-  chain(sid: string | null): SystemRec[] {
+  /** Through the API, POST always makes a new Thing, as FROST does. */
+  createSystem(uid: string, label: string, description: string, feature: string, asset: string, parent: string | null,
+    owner: string | null, projects: number[], properties: Record<string, unknown> = {}): SystemRec {
+    const s: SystemRec = { id: this.ids.next('system'), uid, label, description, feature, asset, parent, owner,
+      projects: [...projects], properties: { ...properties } };
+    this.systems.set(s.id, s);
+    return s;
+  }
+
+  /** A Thing and its ancestors by properties/parent, nearest first. */
+  chain(sid: number | null): SystemRec[] {
     const out: SystemRec[] = [];
-    const seen = new Set<string>();
-    let cur = sid ? this.systems.get(sid) : undefined;
+    const seen = new Set<number>();
+    let cur = sid !== null ? this.systems.get(sid) : undefined;
     while (cur && !seen.has(cur.id)) {
       seen.add(cur.id);
       out.push(cur);
-      cur = cur.parent ? this.systems.get(cur.parent) : undefined;
+      cur = cur.parent ? this.systemByUid(cur.parent) ?? undefined : undefined;
     }
     return out;
   }
 
-  /** store.add_datastream: the same fields are the datastream already there; a new schema a new one (FR-51). */
-  addDatastream(system: string, outputName: string, name: string, schema: DataRecord, owner: string | null = null,
-): [DatastreamRec, boolean] {
-    const same = [...this.datastreams.values()].filter((d) => d.system === system && d.outputName === outputName);
-    const live = same.find((d) => !d.replaced);
-    if (live && sameSchema(live.schema, schema)) return [live, false];
-    const back = same.find((d) => d.replaced && sameSchema(d.schema, schema));
-    for (const d of same) d.replaced = true;
-    if (back) {
-      back.replaced = false;
-      return [back, false];
-    }
-    const d: DatastreamRec = { id: this.ids.next('datastream'), system, outputName, name, schema, owner,
-      series: new Series(schema.fields), replaced: false };
+  // --- datastreams and control streams ---
+  /** Inside the server: the datastream with this outputName under this Thing, made if it is not there. */
+  addDatastream(system: number, outputName: string, name: string, schema: DataRecord, owner: string | null = null,
+    kind?: 'ds' | 'md'): [DatastreamRec, boolean] {
+    for (const d of this.datastreams.values()) if (d.system === system && d.outputName === outputName) return [d, false];
+    return [this.createDatastream(system, outputName, name, schema, owner, kind), true];
+  }
+
+  createDatastream(system: number, outputName: string, name: string, schema: DataRecord, owner: string | null = null,
+    kind?: 'ds' | 'md', description = ''): DatastreamRec {
+    const d: DatastreamRec = { id: this.ids.next('datastream'), kind: kind ?? (logOutput(outputName) ? 'ds' : 'md'),
+      system, outputName, name, description, schema, owner, series: new Series(schema.fields), replaced: false };
     this.datastreams.set(d.id, d);
-    return [d, true];
+    return d;
   }
 
-  addControlstream(system: string, inputName: string, name: string, schema: DataRecord, owner: string | null = null): [ControlstreamRec, boolean] {
-    for (const c of this.controlstreams.values()) {
-      if (c.system === system && c.inputName === inputName && !c.replaced) {
-        if (JSON.stringify(c.schema.fields) === JSON.stringify(schema.fields)) return [c, false];
-        c.replaced = true;
-      }
-    }
-    const c: ControlstreamRec = { id: this.ids.next('controlstream'), system, inputName, name, schema, owner, replaced: false };
+  addControlstream(system: number, inputName: string, name: string, schema: DataRecord, owner: string | null = null): [ControlstreamRec, boolean] {
+    for (const c of this.controlstreams.values()) if (c.system === system && c.inputName === inputName) return [c, false];
+    return [this.createControlstream(system, inputName, name, schema, owner), true];
+  }
+
+  createControlstream(system: number, inputName: string, name: string, schema: DataRecord, owner: string | null = null,
+    description = ''): ControlstreamRec {
+    const c: ControlstreamRec = { id: this.ids.next('controlstream'), system, inputName, name, description, schema, owner,
+      replaced: false };
     this.controlstreams.set(c.id, c);
-    return [c, true];
+    return c;
   }
 
+  /** The first datastream with this outputName under any Thing with this uid. */
   datastream(systemUid: string, outputName: string): DatastreamRec | null {
-    const s = this.systemByUid(systemUid);
-    if (!s) return null;
-    for (const d of this.datastreams.values()) if (d.system === s.id && d.outputName === outputName && !d.replaced) return d;
+    const ids = new Set([...this.systems.values()].filter((s) => s.uid === systemUid).map((s) => s.id));
+    for (const d of this.datastreams.values()) if (ids.has(d.system) && d.outputName === outputName) return d;
     return null;
   }
 
   controlstream(systemUid: string, inputName: string): ControlstreamRec | null {
-    const s = this.systemByUid(systemUid);
-    if (!s) return null;
-    for (const c of this.controlstreams.values()) if (c.system === s.id && c.inputName === inputName && !c.replaced) return c;
+    const ids = new Set([...this.systems.values()].filter((s) => s.uid === systemUid).map((s) => s.id));
+    for (const c of this.controlstreams.values()) if (ids.has(c.system) && c.inputName === inputName) return c;
     return null;
   }
 
-  appendRow(d: DatastreamRec, t: number, values: Record<string, unknown>): void {
+  // --- observations ---
+  /** One observation; returns its id. */
+  appendRow(d: DatastreamRec, t: number, values: Record<string, unknown>): number {
     d.series.appendRow(t, values, ++this.seq);
+    return this.seq;
   }
 
   /** Rows in bulk, inside the server (FR-20a): the CSV importer's write. */
@@ -280,13 +322,13 @@ export class Store {
   }
 }
 
-/** One push subscription to a control stream (§9.2). */
+/** One subscription to an MQTT topic (§9.2): each message is one line of its NDJSON stream. */
 export class Subscription {
   closed = false;
-  constructor(readonly csId: string, readonly account: Account, readonly model: string | null, readonly stream: PushStream) {}
+  constructor(readonly topic: string, readonly account: Account, readonly model: string | null, readonly stream: PushStream) {}
 
-  put(cmd: Record<string, unknown>): void {
-    this.stream.write(JSON.stringify(cmd) + '\n');
+  put(msg: Record<string, unknown>): void {
+    this.stream.write(JSON.stringify(msg) + '\n');
   }
 
   close(): void {
@@ -296,7 +338,7 @@ export class Subscription {
   }
 }
 
-/** Command delivery: pushed to every subscriber at once; dropped without one (§9.1). */
+/** The MQTT broker's part (§9.2): a message on a topic goes to every subscriber at once; without one, nobody. */
 export class Hub {
   subs: Subscription[] = [];
 
@@ -310,8 +352,8 @@ export class Hub {
     this.subs = this.subs.filter((x) => x !== s);
   }
 
-  subscribers(csId: string): Subscription[] {
-    return this.subs.filter((s) => s.csId === csId && !s.closed);
+  subscribers(topic: string): Subscription[] {
+    return this.subs.filter((s) => s.topic === topic && !s.closed);
   }
 
   closeAll(): void {

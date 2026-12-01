@@ -3,9 +3,10 @@
 // (`svc-importer`) and writes in bulk into the server's store (FR-20a). It is the only code that
 // understands the CSV files, through its parser (csv.ts; a port).
 //
-// At each server start it registers `urn:x-barge:importer` with the `catalogue` datastream and the
-// `import` control stream and lists the folder; once the server answers, it subscribes on the
-// internal endpoint, like any receiver, and validates each pushed command. An import parses the
+// At each server start it registers the Thing `urn:x-barge:importer` with the `catalogue` Datastream, its
+// `status` Datastream and the `import` TaskingCapability, and lists the folder; once the server answers, it
+// subscribes to its capability's MQTT topic (v1.1/TaskingCapabilities(id)/Tasks), like any receiver, and validates
+// each Task, reporting each status as an observation on `status`. An import parses the
 // file, computes the QC flags (qc.ts), creates the dataset's datastreams under the sensors and the
 // CO₂ analysers (CO₂ never in the weather record, FR-21c) and writes every row. A changed file is a
 // new dataset; the earlier one is superseded and kept (FR-21a). Overlapping files stay apart (FR-21b).
@@ -16,9 +17,10 @@
 import catalogueJson from '../../../contracts/swe/catalogue-record.json';
 import co2Json from '../../../contracts/swe/co2-record.json';
 import importJson from '../../../contracts/swe/controlstreams/import.json';
+import statusJson from '../../../contracts/swe/status-record.json';
 import weatherJson from '../../../contracts/swe/weather-record.json';
 import { basic, SERVICE_PASSWORD } from './accounts';
-import type { HttpRequest, HttpResponse } from './api';
+import { MQTT, type HttpRequest, type HttpResponse } from './api';
 import { BULK_ROWS, SENSORS, SIM_EPOCH_UNIX, URN } from './constants';
 import { datasetId, parseCsv, Parsed } from './csv';
 import { QUANTITIES } from './fields';
@@ -71,7 +73,7 @@ export interface ImporterRuntime {
   store: Store;
   tap: Tap;
   real(): number;
-  commandStatus(cmdId: string, code: string, message?: string): unknown;
+  report(receiver: SystemRec, taskId: number, code: string, message?: string): void;
   handle(req: HttpRequest): Promise<HttpResponse | null>;
   /** The demonstrator's system hold (D-362): the importer stops at its next step while it is held. */
   gate: Gate;
@@ -104,6 +106,7 @@ export class Importer {
   subscribed = false;
   system: SystemRec | null = null;
   catalogue: DatastreamRec | null = null;
+  status_: DatastreamRec | null = null;
   cs: ControlstreamRec | null = null;
   private published = new Map<string, FileStatus>();
   private importing = new Set<string>();
@@ -120,7 +123,7 @@ export class Importer {
     this.current = new Map();
     this.published = new Map();
     this.importing = new Set();
-    this.system = this.catalogue = this.cs = null;
+    this.system = this.catalogue = this.status_ = this.cs = null;
     this.subscribed = false;
     this.listener = null;
   }
@@ -133,13 +136,15 @@ export class Importer {
   /** Register inside the server, under the importer's service account, and list the folder (quiet). */
   async start(): Promise<void> {
     const st = this.rt.store;
+    const project = st.projectByName('importer');
     [this.system] = st.addSystem(IMPORTER_UID, 'CSV importer',
       'Lists the data folder and imports its CSV files in bulk, inside the server (a module of the data server, FR-20a).',
-      'http://www.w3.org/ns/sosa/System', 'Equipment', null, ACCOUNT);
+      'http://www.w3.org/ns/sosa/System', 'Equipment', null, ACCOUNT, project ? [project.id] : []);
     [this.catalogue] = st.addDatastream(this.system.id, 'catalogue', 'Archive catalogue', master(catalogueJson), ACCOUNT);
+    [this.status_] = st.addDatastream(this.system.id, 'status', 'Task status: CSV importer', master(statusJson), ACCOUNT);
     [this.cs] = st.addControlstream(this.system.id, 'import', 'Import a file', master(importJson), ACCOUNT);
-    this.tap.emit('importer', 'server', 'I', 'register: catalogue datastream, import control stream',
-      { system: IMPORTER_UID, datastreams: ['catalogue'], controlstreams: ['import'] }, { quiet: true });
+    this.tap.emit('importer', 'server', 'I', 'register: catalogue and status Datastreams, import capability',
+      { thing: IMPORTER_UID, datastreams: ['catalogue', 'status'], taskingCapabilities: ['import'] }, { quiet: true });
     await this.rescan(true);
   }
 
@@ -150,7 +155,7 @@ export class Importer {
   }
 
   /**
-   * Hold a push subscription to `import` on the internal endpoint (§9.2, D-223) until the server stops.
+   * Hold a subscription to the MQTT topic of `import` (§9.2) until the server stops.
    * Made of the server's own request handling, with no network in between (FR-65). Resolves once the
    * subscription has opened (or was refused).
    */
@@ -161,7 +166,7 @@ export class Importer {
       if (this.listener === me) this.subscribed = on;
     };
     const res = await this.rt.handle({
-      method: 'GET', path: `/api-internal/controlstreams/${this.cs.id}/commands`, query: 'subscribe=1', body: null,
+      method: 'GET', path: MQTT, query: `topic=${encodeURIComponent(`v1.1/TaskingCapabilities(${this.cs.id})/Tasks`)}`, body: null,
       headers: [['authorization', basic(ACCOUNT, SERVICE_PASSWORD)], ['x-tap-quiet', '1']], rootPath: '', origin: 'http://importer',
     });
     if (!res || res.status !== 200 || !res.stream) return mark(false);
@@ -217,17 +222,17 @@ export class Importer {
   }
 
   // --- commands (FR-27) ------------------------------------------------------------------------------
-  private status(cid: string, code: string, message = ''): void {
-    if (!this.rt.store.commands.has(cid)) return; // gone with Reset instance
-    this.rt.commandStatus(cid, code, message);
-    this.tap.emit('importer', 'server', 'I', `command status: ${code}${message ? ` (${message})` : ''}`,
-      { 'command@id': cid, statusCode: code, message });
+  private status(cid: number, code: string, message = ''): void {
+    if (!this.rt.store.commands.has(cid) || !this.system) return; // gone with Reset instance
+    this.rt.report(this.system, cid, code, message);
+    this.tap.emit('importer', 'server', 'I', `task status: ${code}${message ? ` (${message})` : ''}`,
+      { task: cid, code, message });
   }
 
-  private async onCommand(cmd: { id: string; parameters?: Record<string, unknown> }): Promise<void> {
+  private async onCommand(cmd: { '@iot.id': number; taskingParameters?: Record<string, unknown> }): Promise<void> {
     await this.rt.gate.wait();
-    const p = cmd.parameters ?? {};
-    const cid = cmd.id;
+    const p = cmd.taskingParameters ?? {};
+    const cid = cmd['@iot.id'];
     const action = p.action;
     const file = String(p.file ?? '').trim();
     if (action === 'rescan') {
