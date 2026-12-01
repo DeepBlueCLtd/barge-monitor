@@ -1,10 +1,10 @@
 /// <reference lib="webworker" />
 // One model in its own worker (FR-33): its own Pyodide and the scientific
 // libraries it needs. It reaches the data server as any client does: HTTP
-// requests to the Connected Systems interface, carried by the relay, with its
-// service account's credentials (docs/v4-interfaces.md §9.3, §10.1). Its
-// commands are pushed to it on a subscription held on the server's internal
-// endpoint, a streaming response through the relay (§9.2). There is no other way in.
+// requests to the SensorThings API, carried by the relay, with its service
+// account's credentials (docs/v4-interfaces.md §9.3, §10.1). Its Tasks reach it on
+// its capability's MQTT topic, which the stand-in carries over HTTP as a streaming
+// response through the relay (`mqtt?topic=…`, §9.2). There is no other way in.
 // A model that raises errors, or never returns, stops only itself: the data
 // server, the other models and the display client carry on (AT-14).
 //
@@ -67,14 +67,14 @@ async function http(method: string, path: string, headers: any, body: any): Prom
   return [res.status, out, bytes];
 }
 
-/** A push subscription (§9.2): a streamed answer through the relay, read chunk by chunk. Null when there is no answer. */
-async function openStream(path: string, headers: any, internal: boolean): Promise<{ status: number; next: () => Promise<Uint8Array | null> } | null> {
+/** An MQTT subscription (§9.2): a streamed answer through the relay, read chunk by chunk. Null when there is no answer. */
+async function openStream(topic: string, headers: any): Promise<{ status: number; next: () => Promise<Uint8Array | null> } | null> {
   const h = headers?.toJs ? headers.toJs({ dict_converter: Object.fromEntries }) : headers;
   headers?.destroy?.();
   let res: Response;
   await released();
   try {
-    res = await fetch((internal ? apiUrl + '-internal' : apiUrl) + path, { method: 'GET', headers: h, cache: 'no-store' });
+    res = await fetch(`${apiUrl}/mqtt?topic=${encodeURIComponent(topic)}`, { method: 'GET', headers: h, cache: 'no-store' });
   } catch {
     return null;
   }
@@ -131,8 +131,8 @@ async def _transport(method, path, headers, body):
         raise csmodel.Unavailable("the data server does not answer")
     return int(r[0]), r[1].to_py(), r[2].to_bytes()
 
-async def _stream(path, headers, internal=False):
-    s = await _open_stream(path, to_js(headers, dict_converter=Object.fromEntries), bool(internal))
+async def _stream(topic, headers):
+    s = await _open_stream(topic, to_js(headers, dict_converter=Object.fromEntries))
     if _absent(s):
         raise csmodel.Unavailable("the data server does not answer")
     async def chunks():

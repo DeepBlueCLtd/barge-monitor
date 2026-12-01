@@ -24,14 +24,14 @@ SPEED_LIMIT_MS = 2.0
 CRUISE_SPEED_MS = 1.8
 SLOW_SPEED_MS = 0.9
 
-# --- Connected Systems server (FR-25, FR-29, FR-30, FR-44) -------------------
+# --- SensorThings server (FR-25, FR-29, FR-30, FR-44) -------------------
 DEFAULT_LIMIT = 1000  # observations per page when no limit is given
 MAX_LIMIT = 100_000  # FR-30: a larger page is refused, naming the limit
 QUERY_BUDGET_MS = {  # FR-31 declared queries over a dataset
     "last-hour-each-sensor": 1500,  # raw records, both sensors
     "one-field-four-weeks-summary": 1000,  # one field from an hourly summary datastream
 }
-COMMAND_HOLD_S = 5.0  # §9.1: a command's POST is answered after this hold, in real seconds (OpenSensorHub: ~29.5 s unheard)
+COMMAND_HOLD_S = 5.0  # unused with SensorThings: a Task's POST is answered at once
 
 # --- CSV importer (FR-20 to FR-22, interfaces §7) ---------------------------------
 ROWS_PER_MESSAGE = 1000  # one captured bulk-write message per this many rows (FR-67)

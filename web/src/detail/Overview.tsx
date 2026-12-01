@@ -6,15 +6,15 @@ import { BUILD_SHA, BUILD_TIME } from '../config';
 
 /** A decision this system did not have to make, and the default it adopted instead. */
 const ADOPTED: [string, string, string][] = [
-  ['The shape of the interface', 'OGC API – Connected Systems, Parts 1 and 2', 'systems, datastreams, observations, commands'],
+  ['The shape of the interface', 'OGC SensorThings API, Parts 1 and 2', 'Things, (Multi)Datastreams, Observations, Tasks'],
   ['Discovery, paging, time filters', 'OGC API – Common and Features', 'landing page, conformance, paging'],
   ['Describing sensors and models', 'SensorML and SOSA terms', 'Platform, Sensor, process System'],
   ['Records, units and encodings', 'SWE Common 3.0, as JSON', 'every schema and observation'],
   ['Quality flags', 'QARTOD vocabulary', 'a flag beside each measurement'],
   ['Defining the interface', 'OpenAPI 3.1 and JSON Schema', 'committed masters, checked by tests'],
   ['Errors and credentials', 'HTTP itself (RFC 9110)', 'status codes, Basic authentication'],
-  ['The data server', 'OpenSensorHub, off the shelf', 'a stand-in takes its place in the browser'],
-  ['Authentication and permissions', "OpenSensorHub's own accounts, roles and permissions", '401 without credentials, 403 for CO₂ to a weather-only user'],
+  ['The data server', 'FROST-Server, off the shelf', 'a stand-in takes its place in the browser'],
+  ['Authentication and permissions', "FROST-Server's own accounts and its Projects plugin", '401 without credentials; CO₂ absent to a weather-only user'],
   ['Numerical work', 'numpy and scikit-learn', 'cleaning, means, clustering'],
   ['The screen', 'React, ECharts, React Flow, CodeMirror', 'display, charts, flowchart, editor'],
 ];
@@ -28,10 +28,10 @@ const WRITTEN: [string, string][] = [
 
 /** In a developed system, deliberately not in this demonstrator. Names only. */
 const NOT_HERE: [string, string][] = [
-  ['OpenSensorHub itself', 'a stand-in serves the same interface here; to be confirmed against the real server'],
+  ['FROST-Server itself', 'a stand-in serves the same interface here; the contract suite also runs against the real server (AT-32)'],
   ["The client's real CSV files", 'shown over generated, deliberately awkward files; to be confirmed against the real ones'],
-  ["OpenSensorHub's administration", 'a stub in the control panel stands in for it: assigning roles only'],
-  ['Hiding restricted resources', 'restricted systems are listed and refused with 403, as stock OpenSensorHub does; open with its team'],
+  ["FROST-Server's administration", 'a stub in the control panel stands in for it: assigning roles only'],
+  ['Task status', 'not standard in SensorThings: reported as observations on each receiver\'s status datastream'],
   ['Persistence', 'what models register and publish lives in memory here'],
   ['Deployment and operations', 'hosting, monitoring, backup, upgrades'],
   ['Real data volumes', 'performance beyond the datasets in the data folder here'],

@@ -1,9 +1,9 @@
 // The adoption opening (SRD 4.7 §9.8, docs/v4-interfaces.md §12). With `?hand-made` in the
 // URL the demonstrator opens on the data server as we would write it ourselves: a range of
 // subsystem components to develop, the main ones drawn beside the CSV importer and Models,
-// which we write either way. "Open Standards" shows, in the panel, a short history of OGC API – Connected
-// Systems and a tree of its entities (D-363); from there "Custom Components" goes back to the table and
-// "Open Source" shows a short account of OpenSensorHub (D-365), whose "Adopt" merges them into the single Data server card, one at a time, and hands over to the normal layout (FR-77, FR-125a). The back end starts at the
+// which we write either way. "Open Standards" shows, in the panel, a short history of the OGC SensorThings
+// API and a tree of its entities (D-363); from there "Custom Components" goes back to the table and
+// "Open Source" shows a short account of FROST-Server (D-365), whose "Adopt" merges them into the single Data server card, one at a time, and hands over to the normal layout (FR-77, FR-125a). The back end starts at the
 // Adopt click, while the cards merge, and its startup is shown in the flowchart's status box: the flowchart stays on
 // screen throughout (D-360). Nothing runs before Adopt (FR-122).
 //
@@ -32,13 +32,13 @@ export interface Subsystem {
 
 /** FR-120 (4.7), in the table's order: the main subsystem components, not all of them. */
 export const SUBSYSTEMS: Subsystem[] = [
-  { id: 'sub-webapi', name: 'Web API', role: 'endpoints', does: 'Connected Systems endpoints, discovery, paging, formats', keeps: '—' },
-  { id: 'sub-registry', name: 'Registry', role: 'what exists', does: 'Systems, datastreams, schemas, control streams', keeps: 'a metadata database' },
+  { id: 'sub-webapi', name: 'Web API', role: 'endpoints', does: 'SensorThings endpoints, links between entities, paging, formats', keeps: '—' },
+  { id: 'sub-registry', name: 'Registry', role: 'what exists', does: 'Things, datastreams, their fields, tasking capabilities', keeps: 'a metadata database' },
   { id: 'sub-obsstore', name: 'Observation store', role: 'time series', does: 'Time-series storage, indexes, backups, growth', keeps: 'a time-series database' },
-  { id: 'sub-query', name: 'Query engine', role: 'filters', does: 'Time filters, latest value, building responses', keeps: 'indexes' },
-  { id: 'sub-commands', name: 'Commands', role: 'delivery', does: 'Control streams, delivery to receivers, status', keeps: 'a command log' },
+  { id: 'sub-query', name: 'Query engine', role: 'filters', does: 'Filters on time and values, ordering, building responses', keeps: 'indexes' },
+  { id: 'sub-commands', name: 'Tasking', role: 'delivery', does: 'Tasks, delivery to receivers over MQTT, status', keeps: 'a task log' },
   { id: 'sub-accounts', name: 'Accounts', role: 'users, roles', does: 'Users, passwords, roles, sessions', keeps: 'a user database' },
-  { id: 'sub-permissions', name: 'Permissions', role: 'who sees what', does: 'Who may see and change what', keeps: 'a policy store' },
+  { id: 'sub-permissions', name: 'Permissions', role: 'who sees what', does: 'Projects: who may see, create and task what', keeps: 'a policy store' },
   { id: 'sub-admin', name: 'Admin', role: 'settings', does: 'Settings, start, stop, health', keeps: 'configuration files' },
 ];
 
@@ -56,7 +56,7 @@ export interface Row {
   name: string;
   does: string;
   keeps: string;
-  /** After adopting OpenSensorHub: null for a subsystem it covers (a tick), otherwise what became of it. */
+  /** After adopting FROST-Server: null for a subsystem it covers (a tick), otherwise what became of it. */
   after: string | null;
 }
 const own = (id: string, name: string, does: string, keeps: string, after: string): Row => ({ id, name, does, keeps, after });
@@ -73,7 +73,7 @@ export const isRow = (id: unknown): id is string => typeof id === 'string' && RO
 /** FR-123 (4.7, D-359): the lead before adoption. No count (FR-120, D-230), and no split between written and adopted. */
 export const LEAD_BUILD = 'Written ourselves, the system is a range of components to develop. Which of them could be adopted rather than written is not yet decided.';
 /** FR-124: the lead after Adopt. No number (§16). */
-export const LEAD_ADOPTED = 'OpenSensorHub covers the data server\'s subsystems. The rest is written by us, or adopted as libraries.';
+export const LEAD_ADOPTED = 'FROST-Server covers the data server\'s subsystems. The rest is written by us, or adopted as libraries.';
 
 export interface OpeningLine {
   a: string;
@@ -121,7 +121,7 @@ export type OpeningPhase = 'off' | 'build' | 'merging' | 'adopted';
 /**
  * What the opening panel shows while the phase is `build` (FR-123, D-363): the components table, or the Open
  * Standards view (a short history and a tree of the entities) with its two choices, or the Open Source view (a short
- * account of OpenSensorHub, D-365) with Adopt. Changing it starts nothing.
+ * account of FROST-Server, D-365) with Adopt. Changing it starts nothing.
  */
 export type OpeningView = 'components' | 'standards' | 'opensource';
 
@@ -165,7 +165,7 @@ class Opening {
     if (this.phase.value === 'build') this.view.set('standards');
   }
 
-  /** D-365: "Open Source": a short account of OpenSensorHub, in the panel; nothing starts and the flowchart is unchanged. */
+  /** D-365: "Open Source": a short account of FROST-Server, in the panel; nothing starts and the flowchart is unchanged. */
   showOpenSource() {
     if (this.phase.value === 'build') this.view.set('opensource');
   }
@@ -175,7 +175,7 @@ class Opening {
     if (this.phase.value === 'build') this.view.set('components');
   }
 
-  /** FR-124: Adopt OpenSensorHub (the "Adopt" button of the Open Source view, D-365). One way (FR-126). */
+  /** FR-124: Adopt FROST-Server (the "Adopt" button of the Open Source view, D-365). One way (FR-126). */
   adopt() {
     if (this.phase.value !== 'build') return;
     this.highlighted.set(null);

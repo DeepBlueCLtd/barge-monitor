@@ -117,7 +117,7 @@ function useRoles(): Record<ComponentId, string> {
 }
 
 /**
- * FR-06h: which cards carry a "stand-in" tag. The data server is a stand-in for OpenSensorHub in both back ends
+ * FR-06h: which cards carry a "stand-in" tag. The data server is a stand-in for FROST-Server in both back ends
  * (FR-06j); in stand-in mode the importer, the models and their numerical helpers run in the JavaScript stand-in too.
  * The data folder is the real files in either mode.
  */

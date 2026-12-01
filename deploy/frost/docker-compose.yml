@@ -17,7 +17,7 @@ services:
     depends_on: [db]
     ports: ["8080:8080", "1883:1883", "9876:9876"]
     volumes:
-      # The Projects plugin's Observation rule, fixed for MultiDatastreams (findings/frost-gate.md).
+      # The Projects plugin's Observation rule, fixed for MultiDatastreams (docs/findings/FINDING-2026-12-01-frost-gate.md).
       - ./pluginprojects:/usr/local/tomcat/webapps/FROST-Server/WEB-INF/classes/pluginprojects:ro
 volumes:
   pgdata:

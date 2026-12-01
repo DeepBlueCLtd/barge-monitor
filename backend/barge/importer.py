@@ -184,8 +184,8 @@ class Importer:
 
     def _publish(self, f: dict, status: str, ds: dict | None = None, pct: int | None = None, quiet=False,
                  force=False) -> None:
-        """One catalogue observation (§7). ``records`` is 0 until the file is imported: a Count has no missing
-        value in OpenSensorHub, and the status says whether it counts (D-197)."""
+        """One catalogue observation (§7). ``records`` is 0 until the file is imported: a count has no missing
+        value, and the status says whether it counts (D-197)."""
         key = (f["file"], f["sha256"])
         if not force and self.published.get(key) == status:
             return

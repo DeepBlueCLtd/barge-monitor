@@ -16,10 +16,10 @@ import json
 import re
 
 LETTERS = {
-    "Q": "OGC API – Connected Systems request",
-    "D": "Discovery resource: landing page, conformance, SensorML system and datastream descriptions, SWE Common schema",
-    "O": "Observations, SWE Common JSON",
-    "K": "Command on a Connected Systems control stream",
+    "Q": "OGC SensorThings API request",
+    "D": "Discovery: service root, Things, (Multi)Datastreams and TaskingCapabilities",
+    "O": "Observations, SensorThings JSON (dataArray)",
+    "K": "Task on a SensorThings TaskingCapability, delivered over MQTT",
     "P": "Declared profile, validated by JSON Schema",
     "H": "Plain HTTP status (RFC 9110)",
     "S": "File request: list the data folder, or read a file (internal, no public standard)",

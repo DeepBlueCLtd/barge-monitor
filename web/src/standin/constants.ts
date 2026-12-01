@@ -9,7 +9,7 @@ export const LOGGER_EPOCH_UNIX = 757382400;
 export const SENSORS = ['bow', 'stern'] as const;
 export type Sensor = (typeof SENSORS)[number];
 
-// --- Connected Systems server (FR-25, FR-30, FR-47) ---------------------------------
+// --- SensorThings server (FR-25, FR-30, FR-47) -------------------------------------
 export const DEFAULT_LIMIT = 1000;
 export const MAX_LIMIT = 100_000;
 

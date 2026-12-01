@@ -90,11 +90,15 @@ const shown = (page: Page) => page.evaluate(() => (window as unknown as { bargeC
 async function serverOutputs(page: Page): Promise<string> {
   return page.evaluate(async () => {
     const auth = { authorization: 'Basic ' + btoa('owner:demo-owner') };
-    const ds = (await (await fetch('api/datastreams?limit=10000', { headers: auth })).json()).items as { id: string; outputName: string }[];
+    const ds: { path: string; outputName: string }[] = [];
+    for (const kind of ['Datastreams', 'MultiDatastreams']) {
+      const list = (await (await fetch(`api/v1.1/${kind}?$top=1000`, { headers: auth })).json()).value as { '@iot.id': number; properties: { outputName: string } }[];
+      ds.push(...list.map((d) => ({ path: `${kind}(${d['@iot.id']})`, outputName: d.properties.outputName })));
+    }
     const out: string[] = [];
-    for (const d of ds.filter((x) => /^(runs|clusters|changes|summary-1h-bow)__mission-a/.test(x.outputName)).sort((a, b) => a.id.localeCompare(b.id))) {
-      const rows = await (await fetch(`api/datastreams/${d.id}/observations?f=application/swe%2Bjson&limit=100000`, { headers: auth })).json();
-      out.push(`${d.outputName}:${rows.length}`);
+    for (const d of ds.filter((x) => /^(runs|clusters|changes|summary-1h-bow)__mission-a/.test(x.outputName)).sort((a, b) => a.path.localeCompare(b.path))) {
+      const n = (await (await fetch(`api/v1.1/${d.path}/Observations?$count=true&$top=1`, { headers: auth })).json())['@iot.count'];
+      out.push(`${d.outputName}:${n}`);
     }
     return out.join(',');
   });
@@ -142,7 +146,7 @@ for (const backend of BACKENDS) {
       await expect(page.getByTestId('play')).toHaveCount(0);
       await expect(page.getByTestId('analyst-state')).toHaveText('Not logged in');
       // AT-49: without credentials, discovery and the catalogue are refused with 401; the browser's dialog is kept away.
-      const anon = await page.evaluate(async () => Promise.all(['api/', 'api/systems', 'api/datastreams', 'api/profile.json'].map(async (u) => {
+      const anon = await page.evaluate(async () => Promise.all(['api/v1.1', 'api/v1.1/Things', 'api/v1.1/Datastreams', 'api/v1.1/MultiDatastreams'].map(async (u) => {
         const r = await fetch(u);
         return `${r.status}:${r.headers.get('www-authenticate') ?? ''}`;
       })));
@@ -157,7 +161,7 @@ for (const backend of BACKENDS) {
       expect(await monitorText(page)).not.toMatch(/MISSION|mission-/);
       const t0 = Date.now();
       await login(page);
-      // FR-42: standard discovery after login, the profile at its fixed path (FR-41).
+      // FR-42: standard discovery after login: the service root, the profile Thing (FR-41), every Thing.
       expect(since(log, t0).some((x) => landing(x.url))).toBe(true);
       expect(since(log, t0).some((x) => /profile\.json$/.test(x.url))).toBe(true);
       // After login: Mission A open and paused at its start (interfaces §8).
@@ -269,8 +273,8 @@ for (const backend of BACKENDS) {
       });
       await login(page);
       const seen = await page.evaluate(() => (window as unknown as { hsSeen: string[] }).hsSeen);
-      expect(seen).toContain('GET /api/conformance');
-      expect(seen.some((x) => x.startsWith('GET /api/systems?'))).toBe(true);
+      expect(seen).toContain('GET /api/v1.1');
+      expect(seen.some((x) => x.startsWith('GET /api/v1.1/Things?'))).toBe(true);
       await expect(page.getByTestId('dc-handshake-request')).toHaveCount(0);
       await results(page);
       await page.getByTestId('dc-rate-100').click();
@@ -457,11 +461,11 @@ for (const backend of BACKENDS) {
       for (let i = 0; i < 8 && !(await seenCount()); i++) {
         await page.evaluate(async (hours) => {
           const auth = { authorization: 'Basic ' + btoa('owner:demo-owner'), 'content-type': 'application/json' };
-          const all = (await (await fetch('api/controlstreams?limit=1000', { headers: auth })).json()).items as { id: string; inputName: string; 'system@id': string }[];
-          const sys = (await (await fetch('api/systems?searchMembers=true&f=application/sml%2Bjson&limit=1000', { headers: auth })).json()).items as { id: string; uniqueId: string }[];
-          const summaries = sys.find((x) => x.uniqueId === 'urn:x-barge:process:summaries')!.id;
-          const target = all.find((c) => c.inputName === 'settings' && c['system@id'] === summaries)!;
-          void fetch(`api/controlstreams/${target.id}/commands`, { method: 'POST', headers: auth, body: JSON.stringify({ parameters: { tendency_hours: hours } }) });
+          const filter = encodeURIComponent("properties/uid eq 'urn:x-barge:process:summaries'");
+          const summaries = (await (await fetch(`api/v1.1/Things?$filter=${filter}&$orderby=id%20asc`, { headers: auth })).json()).value[0]['@iot.id'];
+          const caps = (await (await fetch(`api/v1.1/Things(${summaries})/TaskingCapabilities`, { headers: auth })).json()).value as { '@iot.id': number; properties: { inputName: string } }[];
+          const target = caps.find((c) => c.properties.inputName === 'settings')!;
+          void fetch(`api/v1.1/TaskingCapabilities(${target['@iot.id']})/Tasks`, { method: 'POST', headers: auth, body: JSON.stringify({ taskingParameters: { tendency_hours: hours } }) });
         }, 2 + (i % 4));
         await expect.poll(seenCount, { timeout: backend === 'python' ? 120_000 : 6000 }).toBeGreaterThan(0).catch(() => undefined);
       }
@@ -481,7 +485,7 @@ for (const backend of BACKENDS) {
       const bodies: string[] = [];
       page.on('response', async (r) => {
         const chain = r.request().headers()['x-tap-chain'] ?? '';
-        if (!/^dc\d+-/.test(chain) || !/\/observations|\/schema/.test(r.url())) return;
+        if (!/^dc\d+-/.test(chain) || !/\/Observations/.test(r.url())) return;
         try {
           bodies.push(`${r.status()} ${r.url()}\n${await r.text()}`);
         } catch {
@@ -503,12 +507,12 @@ for (const backend of BACKENDS) {
       await page.getByTestId('favourites-button').click();
       expect(await monitorText(page)).not.toMatch(/CO₂|co2/i);
       await page.keyboard.press('Escape');
-      // AT-55: no CO₂ value reaches the client: every observation it read is without CO₂, or refused. A CO₂ schema
-      // may be read: a stream's title may be known, not its contents (D-351).
+      // AT-55: no CO₂ value reaches the client: the CO₂ analysers are absent to the friend (their Project, §9.3), so
+      // nothing it reads names CO₂, and it never asks for a CO₂ datastream.
       expect(bodies.length).toBeGreaterThan(10);
-      const observations = bodies.filter((b) => /\/observations/.test(b.split('\n')[0]));
+      const observations = bodies.filter((b) => /\/Observations/.test(b.split('\n')[0]));
+      expect(observations.length).toBeGreaterThan(0);
       expect(observations.filter((b) => b.startsWith('200') && /co2/i.test(b)).map((b) => b.split('\n')[0])).toEqual([]);
-      expect(observations.some((b) => b.startsWith('403'))).toBe(true); // it asked, and was refused: left out generically (FR-118)
     });
 
     test(`the owner sees CO₂; a change of role takes effect at the next request, the favourite naming CO₂ greyed (AT-58, AT-59), ${backend}`, async ({ page }) => {
@@ -535,7 +539,7 @@ for (const backend of BACKENDS) {
       await page.getByTestId('doi-tag').filter({ hasText: 'Emissions' }).click();
       await expect(page.getByTestId('doi-item')).toHaveCount(1);
       await page.keyboard.press('Escape');
-      // The owner changes the analyst's role in OpenSensorHub's administration (the stand-in, §13.5).
+      // The owner changes the analyst's role in FROST-Server's administration (the stand-in, §13.5).
       await page.getByTestId('control-panel-toggle').click();
       await page.getByTestId('set-role-analyst').selectOption('viewer');
       await page.getByTestId('control-panel-toggle').click();

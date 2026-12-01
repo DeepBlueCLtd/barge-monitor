@@ -1,5 +1,6 @@
 import { expect, Page, test } from '@playwright/test';
 import { BACKENDS } from './site';
+import { getOrNull, obs, q, stream, streams, task, V } from './sta';
 
 // The demonstrator shell (plan Phase 8; SRD §9 but §9.8, §7.3, §7.4, FR-79a; docs/v4-interfaces.md §1 to §3, §13),
 // in both back ends: the JavaScript stand-in and the Python back end in Pyodide. One page per back end, its tests in
@@ -8,7 +9,6 @@ import { BACKENDS } from './site';
 // until the page is reloaded). Every request goes through the Service Worker relay.
 const SLOW = 300_000;
 const URN = 'urn:x-barge:';
-const SWE = 'application/swe%2Bjson';
 const A = 'MISSION_A_20310407.csv';
 const B = 'MISSION_B_20310414.csv';
 const BX = 'MISSION_B_20310414_REEXPORT.csv';
@@ -20,50 +20,10 @@ type User = keyof typeof DEMO;
 const FLOWS = ['importer>folder', 'folder>importer', 'importer>server', 'server>importer', 'client>server', 'server>client',
   'server>models', 'models>server', 'models>scilibs', 'scilibs>models'];
 const LABELS: Record<string, string> = {
-  'server>client': 'HTTP', 'models>server': 'HTTP', 'server>models': 'HTTP · push', 'server>importer': 'push', 'importer>server': 'inside the server',
+  'server>client': 'HTTP', 'models>server': 'HTTP', 'server>models': 'HTTP · MQTT', 'server>importer': 'MQTT', 'importer>server': 'into the database',
 };
 const CARDS = ['client', 'scilibs', 'server', 'models', 'importer', 'folder'];
 const DEMOS = ['down', 'restart', 'essential', 'extra', 'lie', 'password', 'lock', 'overlap', 'degraded', 'friend', 'crafted'];
-
-async function call(page: Page, method: string, path: string, user: User | null = 'owner', body?: unknown): Promise<{ status: number; text: string }> {
-  const auth = user ? 'Basic ' + Buffer.from(`${user}:${DEMO[user]}`).toString('base64') : null;
-  return page.evaluate(async ({ method, path, auth, body }) => {
-    const headers: Record<string, string> = {};
-    if (auth) headers.authorization = auth;
-    if (body !== undefined) headers['content-type'] = 'application/json';
-    const r = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store' });
-    return { status: r.status, text: await r.text() };
-  }, { method, path, auth, body });
-}
-
-async function get(page: Page, path: string, user: User = 'owner') {
-  const a = await call(page, 'GET', path, user);
-  expect(a.status, path).toBe(200);
-  return JSON.parse(a.text);
-}
-
-/** A readiness poll: a refused or failed fetch means "poll again" (2694b00). */
-async function getOrNull(page: Page, path: string) {
-  try {
-    const a = await call(page, 'GET', path);
-    return a.status === 200 ? JSON.parse(a.text) : null;
-  } catch {
-    return null;
-  }
-}
-
-async function systems(page: Page): Promise<Map<string, string>> {
-  const j = await get(page, 'api/systems?searchMembers=true&f=application/sml%2Bjson&limit=1000');
-  return new Map(j.items.map((s: any) => [s.uniqueId, s.id]));
-}
-
-async function datastreams(page: Page, uid: string): Promise<any[]> {
-  return (await get(page, `api/systems/${(await systems(page)).get(uid)}/datastreams?limit=1000`)).items;
-}
-
-async function schemaFields(page: Page, id: string): Promise<string[]> {
-  return (await get(page, `api/datastreams/${id}/schema?obsFormat=${SWE}`)).recordSchema.fields.map((f: any) => f.name);
-}
 
 const captured = (page: Page): Promise<Record<string, number>> => page.evaluate(() => (globalThis as any).bargeCaptured());
 const status = (page: Page, id: string) => page.getByTestId(`${id}-state`);
@@ -147,8 +107,8 @@ for (const backend of BACKENDS) {
       await page.goto(`demo/?mission-a&backend=${backend}`);
       await expect(page.getByTestId('flowchart')).toBeVisible({ timeout: SLOW });
       // In Python mode the models start in their own workers after the server: wait until they are live.
-      await expect.poll(async () => (await getOrNull(page, 'api/systems?searchMembers=true&f=application/sml%2Bjson&limit=1000'))?.items
-        ?.some((s: any) => s.uniqueId === URN + 'process:analysis') ?? false, { timeout: SLOW, intervals: [1000] }).toBe(true);
+      await expect.poll(async () => ((await getOrNull(page, `${V}Things${q({ $filter: `properties/uid eq '${URN}process:analysis'` })}`))?.value?.length ?? 0) > 0,
+        { timeout: SLOW, intervals: [1000] }).toBe(true);
     });
 
     test.afterAll(async () => {
@@ -233,7 +193,7 @@ for (const backend of BACKENDS) {
         for (const c of ['server', 'importer', 'models', 'scilibs']) await expect(page.getByTestId(`card-${c}`).getByTestId('standin-tag')).toBeVisible();
       } else {
         await expect(page.getByTestId('standin-notice')).toHaveCount(0);
-        await expect(page.getByTestId('card-server').getByTestId('standin-tag')).toBeVisible(); // a stand-in for OpenSensorHub either way (FR-06j)
+        await expect(page.getByTestId('card-server').getByTestId('standin-tag')).toBeVisible(); // a stand-in for FROST-Server either way (FR-06j)
         for (const c of ['importer', 'models', 'scilibs']) await expect(page.getByTestId(`card-${c}`).getByTestId('standin-tag')).toHaveCount(0);
       }
       for (const c of ['client', 'folder']) await expect(page.getByTestId(`card-${c}`).getByTestId('standin-tag')).toHaveCount(0);
@@ -252,7 +212,7 @@ for (const backend of BACKENDS) {
       const fields = await page.getByTestId('fields-table').locator('tr[data-field]').evaluateAll((els) => els.map((e) => e.getAttribute('data-field')));
       expect(fields).toEqual(['air_temperature', 'apparent_wind_speed', 'relative_humidity', 'pressure', 'apparent_wind_direction', 'solar_irradiance',
         'water_temperature', 'dew_point', 'bow_minus_stern', 'pressure_tendency_3h', 'readings_removed']);
-      await expect(page.getByTestId('admin-stub')).toContainText('OpenSensorHub administration (stand-in)');
+      await expect(page.getByTestId('admin-stub')).toContainText('FROST-Server administration (stand-in)');
       await page.getByTestId('control-panel-close').click();
       await page.getByTestId('card-folder').click();
       const files = await page.getByTestId('folder-table').locator('tr[data-file]').evaluateAll((els) => els.map((e) => `${e.getAttribute('data-file')}:${e.getAttribute('data-status')}`));
@@ -277,14 +237,14 @@ for (const backend of BACKENDS) {
       await expect(page.getByTestId('activity-summaries')).toContainText('showing its work');
       await expect(page.getByTestId('inner-summaries').locator('animateMotion').first()).toBeAttached();
       await page.getByTestId('card-server').click();
-      await expect(page.getByTestId('server-osh')).toContainText('OpenSensorHub');
+      await expect(page.getByTestId('server-osh')).toContainText('FROST-Server');
       await expect(page.getByTestId('server-osh')).toContainText('stand-in');
       await expect(page.locator(`[data-testid="server-datasets"] tr[data-dataset="${a}"]`)).toContainText(A);
       await expect(page.getByTestId('server-also')).toContainText('CSV importer');
       await expect(page.getByTestId('server-also')).toContainText('Workspaces');
       await expect(page.getByTestId('server-auth')).toContainText('401');
-      await expect(page.getByTestId('server-auth')).toContainText('403');
-      await expect(page.getByTestId('server-auth')).toContainText('listed');
+      await expect(page.getByTestId('server-auth')).toContainText('404');
+      await expect(page.getByTestId('server-auth')).toContainText('absent');
       await expect(page.getByTestId('server-accounts')).toContainText('friend');
       await expect(page.getByTestId('server-gaps')).toContainText('Gaps');
       await expect(page.getByTestId('server-unused')).toContainText('Not used');
@@ -310,9 +270,7 @@ for (const backend of BACKENDS) {
     test(`AT-18: every boundary of §3.1 produces captured messages; outputs are identical with capture on and off, ${backend}`, async () => {
       test.setTimeout(SLOW * 2);
       // An import asked for over HTTP: the importer's flows (the silent one is counted, not drawn), and the models process it.
-      const imp = (await systems(page)).get(URN + 'importer');
-      const cs = (await get(page, `api/systems/${imp}/controlstreams`)).items.find((c: any) => c.inputName === 'import');
-      expect((await call(page, 'POST', `api/controlstreams/${cs.id}/commands`, 'owner', { parameters: { action: 'import', file: C } })).status).toBe(200);
+      expect((await task(page, URN + 'importer', 'import', { action: 'import', file: C })).status).toBe(201);
       await expect.poll(async () => {
         const counts = await captured(page);
         return FLOWS.filter((f) => !Object.keys(counts).some((k) => k.startsWith(f + ':')));
@@ -322,9 +280,8 @@ for (const backend of BACKENDS) {
       expect(counts['server>importer:K']).toBeGreaterThanOrEqual(1);
       // Wait until the models have processed Mission C, so nothing moves while the outputs are compared.
       await expect.poll(async () => {
-        const items = await datastreams(page, URN + 'importer');
-        const cat = items.find((d: any) => d.outputName === 'catalogue');
-        const rows = await get(page, `api/datastreams/${cat.id}/observations?f=${SWE}&limit=100000`);
+        const cat = await stream(page, URN + 'importer', 'catalogue');
+        const rows = cat ? await obs(page, cat, { order: 'made' }) : [];
         return rows.filter((r: any) => r.file === C && r.status === 'imported').map((r: any) => r.dataset).pop() ?? null;
       }, { timeout: SLOW, intervals: [1000] }).not.toBeNull();
       await page.getByTestId('card-models').click();
@@ -334,9 +291,9 @@ for (const backend of BACKENDS) {
         const out: string[] = [];
         for (const [uid, prefix] of [[URN + 'sensor:stern', 'weather__mission-c'], [URN + 'process:summaries', 'summary-1min-bow__mission-c'],
           [URN + 'process:data-cleanse', 'runs__mission-c']]) {
-          const d = (await datastreams(page, uid)).find((x: any) => x.outputName.startsWith(prefix));
+          const d = (await streams(page, uid)).find((x) => x.outputName.startsWith(prefix));
           expect(d, prefix).toBeTruthy();
-          out.push((await call(page, 'GET', `api/datastreams/${d.id}/observations?f=${SWE}&limit=500`)).text);
+          out.push(JSON.stringify(await obs(page, d!, { top: 500 })));
         }
         return out;
       };
@@ -375,24 +332,23 @@ for (const backend of BACKENDS) {
       await expect(status(page, 'client')).toHaveText('Configured', { timeout: SLOW }); // a fresh handshake
       await expect(page.getByTestId('dc-unreachable')).toHaveCount(0);
       // AT-12: switch humidity off. Nothing changes until the next server start.
-      const weather = (await datastreams(page, URN + 'sensor:bow')).find((d: any) => d.outputName.startsWith('weather__mission-a')).id;
+      const weather = (await streams(page, URN + 'sensor:bow')).find((d) => d.outputName.startsWith('weather__mission-a'))!.path;
+      const fieldsOf = async () => ((await getOrNull(page, `${V}${weather}`))?.properties?.fields as any[] | undefined)?.map((f) => f.name);
       await page.getByTestId('field-relative_humidity').click();
       await expect(page.getByTestId('pending')).toBeVisible();
       await expect(page.locator('tr[data-field="relative_humidity"]')).toHaveAttribute('data-now', 'true');
       await expect(page.locator('tr[data-field="relative_humidity"]')).toHaveAttribute('data-next', 'false');
       await expect(page.locator('tr[data-field="dew_point"]')).toHaveAttribute('data-next', 'false'); // its input is off (FR-52)
       await page.waitForTimeout(1500);
-      expect(await schemaFields(page, weather)).toContain('relative_humidity');
+      expect(await fieldsOf()).toContain('relative_humidity');
       await expect(page.getByTestId('chips')).toContainText('Bow · Humidity');
       await page.getByTestId('restart-server').click();
-      await expect.poll(async () => (await getOrNull(page, `api/datastreams/${weather}/schema?obsFormat=${SWE}`))?.recordSchema?.fields
-        ?.map((f: any) => f.name).includes('relative_humidity') ?? 'starting', { timeout: SLOW, intervals: [500] }).toBe(false);
+      await expect.poll(async () => (await fieldsOf())?.includes('relative_humidity') ?? 'starting', { timeout: SLOW, intervals: [500] }).toBe(false);
       await expect(page.getByTestId('pending')).toHaveCount(0);
       await page.getByTestId('field-relative_humidity').click();
       await expect(page.getByTestId('pending')).toBeVisible();
       await page.getByTestId('restart-server').click();
-      await expect.poll(async () => (await getOrNull(page, `api/datastreams/${weather}/schema?obsFormat=${SWE}`))?.recordSchema?.fields
-        ?.map((f: any) => f.name).includes('relative_humidity') ?? 'starting', { timeout: SLOW, intervals: [500] }).toBe(true);
+      await expect.poll(async () => (await fieldsOf())?.includes('relative_humidity') ?? 'starting', { timeout: SLOW, intervals: [500] }).toBe(true);
       await expect(page.getByTestId('pending')).toHaveCount(0);
       await page.getByTestId('control-panel-close').click();
       await page.getByTestId('card-client').click();
@@ -480,8 +436,8 @@ for (const backend of BACKENDS) {
       await nextStep(page);
       await expect(page.getByTestId('demo-watch')).toContainText('never mixed');
       await expect(page.getByTestId('dataset-button')).toContainText(BX, { timeout: SLOW });
-      const bow = await datastreams(page, URN + 'sensor:bow');
-      const weathers = bow.filter((d: any) => /^weather__mission-b-20310414/.test(d.outputName)).map((d: any) => d.outputName);
+      const bow = await streams(page, URN + 'sensor:bow');
+      const weathers = bow.filter((d) => /^weather__mission-b-20310414/.test(d.outputName)).map((d) => d.outputName);
       expect(weathers.length).toBe(2); // each in its own datastream
       expect(new Set(weathers).size).toBe(2);
       await page.getByTestId('card-folder').click();
@@ -505,8 +461,7 @@ for (const backend of BACKENDS) {
       await expect(page.getByTestId('chips')).not.toContainText(/CO₂|co2/i);
       await expect(page.getByTestId('monitor')).not.toContainText(/CO₂/);
       await expect(page.getByTestId('demo-watch')).toContainText('god’s-eye view');
-      // The client's own messages since the friend logged in carry no CO₂ value. A CO₂ schema may be read: a stream's
-      // title may be known, not its contents (D-351).
+      // The client's own messages since the friend logged in carry no CO₂ value: restricted streams are absent to the friend.
       const msgs = await page.evaluate(() => (globalThis as any).bargeMessages() as { src: string; dst: string; content: string; chain?: string }[]);
       // The friend's session is the latest: each login's requests carry chains dc<n>- of its own (client/http.ts).
       const session = (m: { chain?: string }) => Number(/^dc(\d+)-/.exec(m.chain ?? '')?.[1] ?? -1);
@@ -518,11 +473,11 @@ for (const backend of BACKENDS) {
       await expect(page.getByTestId('chips')).toContainText('CO₂'); // the owner sees CO₂ again
     });
 
-    test(`failure demo "the friend asks for CO₂": 403 from the server, and the model rejects the command (FR-93, FR-112a, AT-57, AT-31), ${backend}`, async () => {
+    test(`failure demo "the friend asks for CO₂": 404 from the server, and the model rejects the Task (FR-93, FR-112a, AT-57, AT-31), ${backend}`, async () => {
       test.setTimeout(SLOW * 2);
       await startDemo(page, 'crafted');
-      await expect(page.getByTestId('demo-watch')).toContainText('answers 403');
-      await expect(page.getByTestId('demo-found')).toContainText('answered 403', { timeout: SLOW });
+      await expect(page.getByTestId('demo-watch')).toContainText('answers 404');
+      await expect(page.getByTestId('demo-found')).toContainText('answered 404', { timeout: SLOW });
       await expect(page.getByTestId('demo-found')).toContainText('REJECTED: a requested source is not available');
       await putBack(page);
     });

@@ -13,7 +13,7 @@ export interface SuiteResult {
   detail: string;
 }
 
-/** The suite's client (suite.py's docstring): request() and open_stream(), over the seam's port. */
+/** The suite's client (suite.py's docstring): request() and open_topic(), over the seam's port. */
 const CLIENT_PY = `
 import json
 from urllib.parse import urlencode
@@ -41,7 +41,7 @@ class Stream:
 
 
 class Client:
-    async def _call(self, method, path, params, body, headers, internal):
+    async def _call(self, method, path, params, body, headers):
         headers = dict(headers or {})
         data = None
         if body is not None:
@@ -49,16 +49,17 @@ class Client:
                 headers["Content-Type"] = "application/json"
             data = to_js(json.dumps(body).encode())
         q = urlencode(params or {})
-        return await js.bargeSuiteCall(method, "api-internal" if internal else "api", "/" + path.lstrip("/"), q,
+        return await js.bargeSuiteCall(method, "api", "/" + path.lstrip("/"), q,
                                        to_js([[k, v] for k, v in headers.items()]), data)
 
     async def request(self, method, path, params=None, body=None, headers=None):
-        r = await self._call(method, path, params, body, headers, False)
+        r = await self._call(method, path, params, body, headers)
         hs = {str(k): str(v) for k, v in r.headers.to_py()}
         return r.status, hs, suite.read_body(bytes(r.body.to_py()))
 
-    async def open_stream(self, path, params=None, headers=None, internal=False):
-        return Stream(await self._call("GET", path, params, None, headers, internal))
+    async def open_topic(self, topic, headers=None):
+        """An MQTT topic, as the stand-in carries it over HTTP (api/mqtt?topic=...)."""
+        return Stream(await self._call("GET", "mqtt", {"topic": topic}, None, headers))
 
 `;
 

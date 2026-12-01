@@ -39,7 +39,7 @@ export function DetailPanel() {
   );
 }
 
-const ZONE_EXTRA: Partial<Record<ComponentId, string>> = { server: 'OGC API – Connected Systems' };
+const ZONE_EXTRA: Partial<Record<ComponentId, string>> = { server: 'OGC SensorThings API' };
 
 function Panel({ id }: { id: ComponentId }) {
   const c = COMPONENTS[id];

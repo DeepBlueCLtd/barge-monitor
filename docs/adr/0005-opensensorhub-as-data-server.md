@@ -1,5 +1,7 @@
 # ADR 0005: OpenSensorHub, off the shelf, is the data server
 
+**Superseded** by ADR 0011 (FROST-Server and SensorThings), 2026-12-01.
+
 **Status:** proposed, 2026-11-23 (SRD 4.2 §3, §6.3, §6.5, §7, FR-38, FR-81). Supersedes
 ADR 0001. The demonstrator's architecture view shows this design, with the Version 4.1
 server as the stand-in. A spike against a stock OpenSensorHub is recorded below; three

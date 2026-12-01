@@ -1,7 +1,7 @@
 // The opening panel (SRD 4.7 §9.8, FR-123 to FR-126; D-359): every component, as we would develop
 // it ourselves, with what it does; an "Open Standards" button, which shows a short history of OGC API – Connected
 // Systems and a tree of its entities, then "Custom Components" (back to the table) or "Open Source" (D-363), a short
-// account of OpenSensorHub whose "Adopt" starts the merge (D-365). The button sits below the table (D-365).
+// account of FROST-Server whose "Adopt" starts the merge (D-365). The button sits below the table (D-365).
 // Before Adopt nothing
 // says which could be adopted; after it, a column says what became of each. Crisp, not sketched (VS-18). Nothing in
 // it is gold and nothing is marked as ours (FR-121); no count or number is shown (FR-120,
@@ -52,7 +52,7 @@ export function OpeningPanel() {
       <p className="opening-lead" data-testid="opening-lead">{adopted ? LEAD_ADOPTED : LEAD_BUILD}</p>
       <table className="opening-table" data-testid="opening-table">
         <thead>
-          <tr><th>Component</th><th>What it does</th><th>Keeps data in</th>{adopted && <th className="tick-col">With OpenSensorHub</th>}</tr>
+          <tr><th>Component</th><th>What it does</th><th>Keeps data in</th>{adopted && <th className="tick-col">With FROST-Server</th>}</tr>
         </thead>
         <tbody>
           {ROWS.map((r) => (
@@ -62,7 +62,7 @@ export function OpeningPanel() {
               <td>{r.keeps}</td>
               {adopted && (r.after === null
                 ? (SUBSYSTEM_IDS.indexOf(r.id as never) < landed
-                  ? <td className="tick" data-testid="tick" aria-label="covered by OpenSensorHub">✓</td>
+                  ? <td className="tick" data-testid="tick" aria-label="covered by FROST-Server">✓</td>
                   : <td className="tick-waiting" />)
                 : all ? <td className="after" data-testid="after">{r.after}</td> : <td className="after-waiting" />)}
             </tr>

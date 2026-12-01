@@ -70,8 +70,8 @@ bridge = Bridge(fetch_index=_fetch_index, fetch_file=_fetch_file, silent_import=
 
 /**
  * One request through the seam. While the server is starting or down the bridge answers nothing, and the
- * relay reports a network failure (§9.1). A push subscription (§9.2) is streamed: {status, headers, stream: true},
- * then {chunk} per command and {end: true}; the relay's {cancel: true} ends it.
+ * relay reports a network failure (§9.1). An MQTT subscription (§9.2) is streamed: {status, headers, stream: true},
+ * then {chunk} per message and {end: true}; the relay's {cancel: true} ends it.
  */
 let requestSeq = 0;
 

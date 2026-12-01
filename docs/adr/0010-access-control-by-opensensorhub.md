@@ -1,5 +1,7 @@
 # ADR 0010: Access control is OpenSensorHub's own; no gateway of ours
 
+**Superseded** by ADR 0011 (FROST-Server and SensorThings), 2026-12-01.
+
 **Status:** accepted, 2026-11-26 (SRD 4.7 FR-93, FR-118, C6, §15; interfaces §9.3 and §14;
 decisions D-221 to D-226). Supersedes ADR 0008. Restores ADR 0005 item 1 ("used as
 shipped") for access control.

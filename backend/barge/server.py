@@ -1,10 +1,10 @@
-"""The data server (C-04): one start of the stand-in for OpenSensorHub.
+"""The data server (C-04): one start of the stand-in for FROST-Server.
 
 An instance is created at each server start. It freezes the field offering (FR-51); then its
 modules start: the CSV importer registers, lists the data folder and, at the first start of a page
 load, imports Mission A silently (FR-15). Until then the server answers nothing (4.7, §9.1: no 503
-and no instance identifier). The store of created resources (``store.py``: systems, datastreams,
-control streams, commands and observations) outlives it, as OpenSensorHub's database does.
+and no instance identifier). The store of created resources (``store.py``: Things, datastreams,
+tasking capabilities, Tasks and observations) outlives it, as FROST-Server's database does.
 
 The server holds no client sessions (FR-06). Its configuration makes the collection platform, its
 bow and stern sensors and their CO₂ analysers, the Models system and a workspace per user; the

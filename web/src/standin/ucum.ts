@@ -1,9 +1,7 @@
-// Is a unit code UCUM? (D-195; the twin of backend/barge/ucum.py.) OpenSensorHub checks every
-// `uom.code` in a datastream's or control stream's schema against UCUM, strictly, and refuses the
-// resource otherwise (400 "Invalid UCUM code 'ppm'"). The stand-ins refuse the same codes, so that a
-// client's slip shows in the browser too. UCUM's grammar (products, quotients, exponents, factors,
+// Is a unit code UCUM? (D-195; the twin of backend/barge/ucum.py.) The demonstrator's unit codes are
+// checked against UCUM, strictly, by the tests; FROST-Server does not check units itself. UCUM's grammar (products, quotients, exponents, factors,
 // parentheses, annotations) over the atoms a weather or process model plausibly uses; an atom outside
-// that table is refused, as an unknown atom is by OpenSensorHub.
+// that table is refused.
 
 const PREFIXES = ['da', 'Ki', 'Mi', 'Gi', 'Ti', 'Y', 'Z', 'E', 'P', 'T', 'G', 'M', 'k', 'h', 'd', 'c', 'm', 'u', 'n', 'p',
   'f', 'a', 'z', 'y'];

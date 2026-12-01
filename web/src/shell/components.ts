@@ -30,16 +30,16 @@ export const COMPONENTS: Record<ComponentId, ComponentInfo> = {
   importer: {
     id: 'importer', code: 'C-03', name: 'CSV importer', role: 'reads the CSV · a module of the server', zone: 'back', valueAdd: false,
     does: "The only code that understands the CSV files. It lists the folder, publishes an archive catalogue (each file's name, size, date, hash, span and status), and on an import command reads a file and writes every row in bulk into the data server's store, each file as its own dataset. Overlapping files are kept apart; a changed file becomes a new dataset and the old one is kept, superseded.",
-    why: "New build · back end: written for this system. In a developed system it is a module of OpenSensorHub, written against its extension interface, so its writes happen inside the server rather than over HTTP. It is the one place that would change if the files did.",
+    why: "New build · back end: written for this system. In a developed system it writes straight into FROST-Server's database in bulk (COPY), with the SensorThings API as the fallback. It is the one place that would change if the files did.",
   },
   server: {
-    id: 'server', code: 'C-04', name: 'Data server', role: 'OpenSensorHub · OGC Connected Systems', zone: 'third', valueAdd: false,
-    does: 'OpenSensorHub, an open-source server for OGC API – Connected Systems: authentication and permissions, discovery, systems, datastreams, observations, control streams and command delivery, and the store behind them, served over HTTP to the display client and the models alike. A Java server cannot run in a browser, so here a stand-in takes its place and serves the same interface.',
+    id: 'server', code: 'C-04', name: 'Data server', role: 'FROST-Server · OGC SensorThings', zone: 'third', valueAdd: false,
+    does: 'FROST-Server, an open-source server for the OGC SensorThings API: authentication and Projects, Things, datastreams, observations, tasking capabilities and Task delivery over MQTT, and the store behind them, served over HTTP to the display client and the models alike. A Java server cannot run in a browser, so here a stand-in takes its place and serves the same interface.',
     why: 'Third-party libraries: off the shelf, openly maintained, not our code. The system adopts it as shipped; the CSV importer is the module written for it.',
   },
   models: {
     id: 'models', code: 'C-05', name: 'Models', role: 'process systems', zone: 'back', valueAdd: true,
-    does: "Core models and empty slots, each an OGC process system in its own worker, registered over the data server's own HTTP interface, processing each dataset as soon as it is imported, and taking commands pushed on their control streams.",
+    does: "Core models and empty slots, each a SensorThings Thing in its own worker, registered over the data server's own HTTP interface, processing each dataset as soon as it is imported, and taking Tasks delivered over MQTT.",
     why: 'New build · back end.',
   },
   scilibs: {
@@ -60,18 +60,18 @@ export const isComponentId = (id: unknown): id is ComponentId => typeof id === '
 
 export const nameOf = (id: string) => COMPONENTS[id as ComponentId]?.name ?? id;
 
-/** How a flow is carried (FR-65): HTTP, pushed, inside the server, a file read or a library call. */
-export type Via = 'HTTP' | 'push' | 'HTTP · push' | 'inside the server' | 'file' | 'call';
+/** How a flow is carried (FR-65): HTTP, MQTT, into the database, a file read or a library call. */
+export type Via = 'HTTP' | 'MQTT' | 'HTTP · MQTT' | 'into the database' | 'file' | 'call';
 
 /** SRD §3.1 (4.7): which letters cross each directed flow, and how each is carried (FR-65). */
 export const FLOWS: { src: ComponentId; dst: ComponentId; letters: string[]; via: Via }[] = [
   { src: 'importer', dst: 'folder', letters: ['S'], via: 'file' },
   { src: 'folder', dst: 'importer', letters: ['L'], via: 'file' },
-  { src: 'importer', dst: 'server', letters: ['I'], via: 'inside the server' },
-  { src: 'server', dst: 'importer', letters: ['K'], via: 'push' },
+  { src: 'importer', dst: 'server', letters: ['I'], via: 'into the database' },
+  { src: 'server', dst: 'importer', letters: ['K'], via: 'MQTT' },
   { src: 'client', dst: 'server', letters: ['Q', 'K'], via: 'HTTP' },
   { src: 'server', dst: 'client', letters: ['D', 'P', 'O', 'H'], via: 'HTTP' },
-  { src: 'server', dst: 'models', letters: ['D', 'O', 'H', 'K'], via: 'HTTP · push' },
+  { src: 'server', dst: 'models', letters: ['D', 'O', 'H', 'K'], via: 'HTTP · MQTT' },
   { src: 'models', dst: 'server', letters: ['Q', 'O', 'I'], via: 'HTTP' },
   { src: 'models', dst: 'scilibs', letters: ['I'], via: 'call' },
   { src: 'scilibs', dst: 'models', letters: ['I'], via: 'call' },

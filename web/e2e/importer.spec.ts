@@ -3,15 +3,12 @@ import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { expect, Page, test } from '@playwright/test';
 import { BACKENDS } from './site';
+import { all, call, obs, settle, Stream, stream, task, things, URN, V } from './sta';
 
 // The CSV importer (plan Phase 5; docs/v4-interfaces.md §5–§7; SRD §6.1, §6.2), in the browser, through the
 // relay, in both back ends: the JavaScript stand-in and the Python back end in Pyodide. Every request is a
-// fetch made by the page, so it goes through the Service Worker relay to the back-end worker.
+// SensorThings request made by the page (sta.ts), so it goes through the Service Worker relay to the back-end worker.
 const SLOW_MS = 180_000;
-const DEMO = { owner: 'demo-owner', friend: 'demo-friend' };
-type User = keyof typeof DEMO;
-const URN = 'urn:x-barge:';
-const SWE = 'application/swe%2Bjson';
 const A = 'MISSION_A_20310407.csv';
 const B = 'MISSION_B_20310414.csv';
 const BX = 'MISSION_B_20310414_REEXPORT.csv';
@@ -20,61 +17,25 @@ const DATA = new URL('../../dist-site/demo/data/', import.meta.url);
 const FOLDER = new URL('folder/', DATA);
 const TEST_FOLDER = new URL('e2e-folder/', DATA); // a test-only folder, chosen with ?folder= (D-272)
 
-interface Answer {
-  status: number;
-  text: string;
-}
-
-async function call(page: Page, method: string, path: string, user: User | null = 'owner', body?: unknown): Promise<Answer> {
-  const auth = user ? 'Basic ' + Buffer.from(`${user}:${DEMO[user]}`).toString('base64') : null;
-  return page.evaluate(async ({ method, path, auth, body }) => {
-    const headers: Record<string, string> = {};
-    if (auth) headers.authorization = auth;
-    if (body !== undefined) headers['content-type'] = 'application/json';
-    const r = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
-    return { status: r.status, text: await r.text() };
-  }, { method, path, auth, body });
-}
-
-async function get(page: Page, path: string, user: User = 'owner') {
-  const a = await call(page, 'GET', path, user);
-  expect(a.status, path).toBe(200);
-  return JSON.parse(a.text);
-}
-
-async function systems(page: Page): Promise<Map<string, string>> {
-  const j = await get(page, 'api/systems?searchMembers=true&f=application/sml%2Bjson&limit=1000');
-  return new Map(j.items.map((s: any) => [s.uniqueId, s.id]));
-}
-
-async function datastream(page: Page, uid: string, output: string): Promise<any> {
-  const sy = await systems(page);
-  return (await get(page, `api/systems/${sy.get(uid)}/datastreams`)).items.find((d: any) => d.outputName === output);
+async function datastream(page: Page, uid: string, output: string): Promise<Stream> {
+  const d = await stream(page, uid, output);
+  expect(d, `${uid} ${output}`).toBeTruthy();
+  return d!;
 }
 
 /** The catalogue folded per file: the latest observation of each is its current status (§7). */
 async function catalogue(page: Page): Promise<Map<string, any>> {
   const cat = await datastream(page, URN + 'importer', 'catalogue');
-  const rows = await get(page, `api/datastreams/${cat.id}/observations?f=${SWE}&limit=100000`);
   const out = new Map<string, any>();
-  for (const r of rows) out.set(r.file, r);
+  for (const r of await obs(page, cat, { order: 'made' })) out.set(r.file, r);
   return out;
 }
 
-/** Send `import` (or `rescan`) as the owner, without waiting on the held answer (AT-39); then its reports. */
+/** Send `import` (or `rescan`) as the owner: the Task's POST answers at once (AT-39); then its reports' codes. */
 async function command(page: Page, action: string, file: string): Promise<string[]> {
-  const imp = (await systems(page)).get(URN + 'importer');
-  const cs = (await get(page, `api/systems/${imp}/controlstreams`)).items.find((c: any) => c.inputName === 'import');
-  const sent = await call(page, 'POST', `api/controlstreams/${cs.id}/commands`, 'owner', { parameters: { action, file } });
-  expect(sent.status).toBe(200); // the importer was subscribed: the command was pushed (§9.1)
-  const id = JSON.parse(sent.text).id;
-  let codes: string[] = [];
-  await expect.poll(async () => {
-    const items = (await get(page, `api/commands/${id}/status`)).items.filter((r: any) => r.statusCode !== 'PENDING');
-    codes = items.map((r: any) => r.statusCode);
-    return codes[codes.length - 1];
-  }, { timeout: SLOW_MS, intervals: [250] }).toMatch(/COMPLETED|FAILED|REJECTED/);
-  return codes;
+  const t = await task(page, URN + 'importer', 'import', { action, file });
+  expect(t.status).toBe(201);
+  return (await settle(page, URN + 'importer', t.id, SLOW_MS)).map((r) => r.code);
 }
 
 async function captured(page: Page): Promise<Record<string, number>> {
@@ -90,7 +51,7 @@ function csvLines(folder: URL, file: string): { head: string[]; rows: string[] }
 }
 
 const cell = (csv: { head: string[]; rows: string[] }, i: number, col: string) => csv.rows[i].split(';')[csv.head.indexOf(col)];
-const num = (s: string, scale = 1) => (s === '-9999' ? 'NaN' : Math.round(Number(s.replace(',', '.')) * scale * 100) / 100);
+const num = (s: string, scale = 1) => (s === '-9999' ? null : Math.round(Number(s.replace(',', '.')) * scale * 100) / 100);
 
 function folderHashes(): Record<string, string> {
   const out: Record<string, string> = {};
@@ -104,7 +65,7 @@ async function open(page: Page, url: string) {
   await page.goto(url);
   await expect(page.getByTestId('flowchart')).toBeVisible({ timeout: SLOW_MS });
   // In Python mode the models start in their own workers after the server: wait until they have registered.
-  await expect.poll(async () => (await systems(page)).has(URN + 'process:analysis'), { timeout: SLOW_MS, intervals: [1000] }).toBe(true);
+  await expect.poll(async () => (await things(page)).has(URN + 'process:analysis'), { timeout: SLOW_MS, intervals: [1000] }).toBe(true);
 }
 
 for (const backend of BACKENDS) {
@@ -133,8 +94,8 @@ for (const backend of BACKENDS) {
       expect([a.start, a.end]).toEqual(['2031-04-07T00:00:00Z', '2031-04-07T23:59:59Z']);
       for (const f of [B, BX, C]) {
         expect(cat.get(f).status, f).toBe('not-imported');
-        expect(cat.get(f).records, f).toBe(0); // a Count has no missing value in OpenSensorHub (D-197)
-        expect(cat.get(f).dataset, f).toBe('');
+        expect(cat.get(f).records, f).toBe(0); // records 0 until imported (D-197)
+        expect(cat.get(f).dataset ?? '', f).toBe('');
       }
       const index = JSON.parse(readFileSync(new URL('index.json', FOLDER), 'utf8')).files;
       for (const f of index) expect([cat.get(f.file).size, cat.get(f.file).modified, cat.get(f.file).sha256]).toEqual([f.size, f.modified, f.sha256]);
@@ -165,29 +126,29 @@ for (const backend of BACKENDS) {
       const stern = await datastream(page, URN + 'sensor:stern', `weather__${ds}`);
       for (const s of ['bow', 'stern']) expect(await datastream(page, `${URN}sensor:${s}:co2`, `co2__${ds}`), s).toBeTruthy();
       // The stern has no apparent wind speed column in Mission C: no such field (degraded, FR-21).
-      const fields = async (d: any) => (await get(page, `api/datastreams/${d.id}/schema?obsFormat=${SWE}`)).recordSchema.fields.map((f: any) => f.name);
-      expect(await fields(bow)).toContain('apparent_wind_speed');
-      expect(await fields(stern)).not.toContain('apparent_wind_speed');
-      expect(await fields(stern)).not.toContain('apparent_wind_speed_qc');
-      expect(await fields(stern)).toContain('air_temperature');
+      const fields = (d: Stream) => d.fields.map((f: any) => f.name);
+      expect(fields(bow)).toContain('apparent_wind_speed');
+      expect(fields(stern)).not.toContain('apparent_wind_speed');
+      expect(fields(stern)).not.toContain('apparent_wind_speed_qc');
+      expect(fields(stern)).toContain('air_temperature');
       // AT-01 spot checks: the served observations are the file's rows, in declared units (°C, m/s, hPa).
       const csv = csvLines(FOLDER, C);
       const t0 = Date.UTC(2031, 3, 21) / 1000;
       for (const i of [0, 4321, 30000, 43199]) {
         const when = new Date((t0 + i) * 1000).toISOString().replace('.000', '');
-        const [b] = await get(page, `api/datastreams/${bow.id}/observations?f=${SWE}&phenomenonTime=${when}/${when}`);
-        const [s] = await get(page, `api/datastreams/${stern.id}/observations?f=${SWE}&phenomenonTime=${when}/${when}`);
+        const [b] = await obs(page, bow, { from: when, until: when });
+        const [s] = await obs(page, stern, { from: when, until: when });
         expect(b.time, `row ${i}`).toBe(when);
         expect(b.air_temperature, `row ${i}`).toEqual(num(cell(csv, i, 'BOW_AT[dC]'), 0.1));
         expect(b.pressure, `row ${i}`).toEqual(num(cell(csv, i, 'BOW_PR[hPa]')));
         const kn = cell(csv, i, 'BOW_AWS[kn]');
-        if (kn === '-9999') expect(b.apparent_wind_speed).toBe('NaN');
+        if (kn === '-9999') expect(b.apparent_wind_speed).toBeNull();
         else expect(Math.abs(b.apparent_wind_speed - Number(kn.replace(',', '.')) * 0.514444)).toBeLessThan(0.006);
         expect(s.water_temperature, `row ${i}`).toEqual(num(cell(csv, i, 'STN_WT[dC]'), 0.1));
         expect(s).not.toHaveProperty('apparent_wind_speed');
         expect(csv.head).not.toContain('STN_AWS[kn]');
       }
-      // Captured as interfaces §2 says: S and L to and from the folder, one I per 1,000 rows, the pushed K.
+      // Captured as interfaces §2 says: S and L to and from the folder, one I per 1,000 rows, the Task published as K.
       const counts = await captured(page);
       expect(counts['importer>folder:S']).toBeGreaterThanOrEqual(1);
       expect(counts['folder>importer:L']).toBeGreaterThanOrEqual(1);
@@ -210,11 +171,12 @@ for (const backend of BACKENDS) {
       const dbx = await datastream(page, URN + 'sensor:bow', `weather__${bx}`);
       expect(db.id).not.toBe(dbx.id);
       // Before the re-export starts, only B has readings; in the overlap each holds its own file's readings.
-      expect(await get(page, `api/datastreams/${dbx.id}/observations?f=${SWE}&phenomenonTime=2031-04-14T00:00:00Z/2031-04-14T05:59:59Z&limit=10`)).toEqual([]);
-      expect((await get(page, `api/datastreams/${db.id}/observations?f=${SWE}&phenomenonTime=2031-04-14T00:00:00Z/2031-04-14T05:59:59Z&limit=10`)).length).toBe(10);
-      const span = 'phenomenonTime=2031-04-14T06:00:00Z/2031-04-14T23:59:59Z&limit=100000';
-      const rb = await get(page, `api/datastreams/${db.id}/observations?f=${SWE}&${span}`);
-      const rbx = await get(page, `api/datastreams/${dbx.id}/observations?f=${SWE}&${span}`);
+      const early = { from: '2031-04-14T00:00:00Z', until: '2031-04-14T05:59:59Z', top: 10 };
+      expect(await obs(page, dbx, early)).toEqual([]);
+      expect((await obs(page, db, early)).length).toBe(10);
+      const span = { from: '2031-04-14T06:00:00Z', until: '2031-04-14T23:59:59Z' };
+      const rb = await obs(page, db, span);
+      const rbx = await obs(page, dbx, span);
       expect(rb.length).toBe(18 * 3600);
       expect(rbx.length).toBe(18 * 3600);
       const differ = rb.map((x: any, i: number) => (JSON.stringify(x) === JSON.stringify(rbx[i]) ? -1 : i)).filter((i: number) => i >= 0);
@@ -224,21 +186,20 @@ for (const backend of BACKENDS) {
       for (const i of differ.slice(0, 10)) expect(rb[i].air_temperature).toEqual(num(cell(csvB, 6 * 3600 + i, 'BOW_AT[dC]'), 0.1));
     });
 
-    test('the friend gets 403 on a CO₂ datastream\'s observations, reads its title and schema (D-351), and reads its weather (FR-93, FR-21c)', async () => {
+    test('a CO₂ datastream is absent to the friend, who reads its weather (FR-93, FR-21c)', async () => {
       const ds = (await catalogue(page)).get(A).dataset;
       const co2 = await datastream(page, URN + 'sensor:stern:co2', `co2__${ds}`);
       const weather = await datastream(page, URN + 'sensor:stern', `weather__${ds}`);
-      for (const p of [`api/datastreams/${co2.id}`, `api/datastreams/${co2.id}/schema?obsFormat=${SWE}`]) {
-        expect((await call(page, 'GET', p, 'friend')).status, p).toBe(200); // a stream's title may be known (D-351)
-      }
-      for (const p of [`api/datastreams/${co2.id}/observations?f=${SWE}&limit=5`, `api/datastreams/${co2.id}/observations?f=${SWE}&resultTime=latest`]) {
-        expect((await call(page, 'GET', p, 'friend')).status, p).toBe(403);
+      // The analyser is in a Project the friend has no role in: it and its datastreams are absent (404), not refused.
+      for (const p of [`${V}${co2.path}`, `${V}${co2.path}/Observations?$top=5`]) {
+        expect((await call(page, 'GET', p, 'friend')).status, p).toBe(404);
         expect((await call(page, 'GET', p, 'owner')).status, p).toBe(200);
       }
-      const rows = await get(page, `api/datastreams/${co2.id}/observations?f=${SWE}&limit=5`);
+      expect((await things(page, 'friend')).has(URN + 'sensor:stern:co2')).toBe(false);
+      const rows = await obs(page, co2, { top: 5 });
       expect(Object.keys(rows[0])).toEqual(['time', 'co2', 'co2_qc']);
-      expect((await call(page, 'GET', `api/datastreams/${weather.id}/observations?f=${SWE}&limit=5`, 'friend')).status).toBe(200);
-      expect(JSON.stringify(await get(page, `api/datastreams/${weather.id}/schema?obsFormat=${SWE}`, 'friend'))).not.toContain('co2');
+      expect((await call(page, 'GET', `${V}${weather.path}/Observations?$top=5`, 'friend')).status).toBe(200);
+      expect(JSON.stringify(weather.fields)).not.toContain('co2');
     });
 
     test('Reset instance empties the store and leaves the data folder byte-identical (AT-54, FR-50a)', async () => {
@@ -273,9 +234,9 @@ for (const backend of BACKENDS) {
           return 'not answering';
         }
       }, { timeout: SLOW_MS, intervals: [500] }).toBe(Array(4).fill('not-imported:0').join(','));
-      const names = (await get(page, 'api/datastreams?limit=10000')).items.map((d: any) => d.outputName);
+      const names = [...await all(page, `${V}Datastreams?$top=1000`), ...await all(page, `${V}MultiDatastreams?$top=1000`)].map((d: any) => d.properties?.outputName);
       expect(names.filter((n: string) => n.includes('__'))).toEqual([]);
-      expect((await call(page, 'GET', `api/datastreams/${old.id}`)).status).toBe(404);
+      expect((await call(page, 'GET', `${V}${old.path}`)).status).toBe(404);
       // Mission A is not imported again until the page is reloaded (FR-15).
       await page.waitForTimeout(3000);
       expect((await catalogue(page)).get(A).status).toBe('not-imported');
@@ -283,7 +244,7 @@ for (const backend of BACKENDS) {
       expect(folderHashes()).toEqual(before);
       expect(await served()).toEqual(before);
       // The 4.1 app carries on: the server runs, and the models register again.
-      await expect.poll(async () => (await systems(page)).has(URN + 'process:analysis'), { timeout: SLOW_MS, intervals: [1000] }).toBe(true);
+      await expect.poll(async () => (await things(page)).has(URN + 'process:analysis'), { timeout: SLOW_MS, intervals: [1000] }).toBe(true);
       await expect(page.getByTestId('flowchart')).toBeVisible();
     });
   });
@@ -324,15 +285,15 @@ for (const backend of BACKENDS) {
       expect(now.dataset).not.toBe(old);
       // The catalogue keeps one entry per file and hash: the earlier one is superseded.
       const cat = await datastream(page, URN + 'importer', 'catalogue');
-      const rows = await get(page, `api/datastreams/${cat.id}/observations?f=${SWE}&limit=100000`);
+      const rows = await obs(page, cat, { order: 'made' });
       const latest = new Map<string, any>();
       for (const r of rows.filter((r: any) => r.file === C)) latest.set(r.dataset || r.sha256, r);
       expect(latest.get(old).status).toBe('superseded');
       // Both datasets open; the new one has the changed reading.
       const o = await datastream(page, URN + 'sensor:bow', `weather__${old}`);
       const n = await datastream(page, URN + 'sensor:bow', `weather__${now.dataset}`);
-      const [ro] = await get(page, `api/datastreams/${o.id}/observations?f=${SWE}&limit=1`);
-      const [rn] = await get(page, `api/datastreams/${n.id}/observations?f=${SWE}&limit=1`);
+      const [ro] = await obs(page, o, { top: 1 });
+      const [rn] = await obs(page, n, { top: 1 });
       expect(rn.air_temperature).toBeCloseTo(ro.air_temperature + 0.5, 5);
     } finally {
       await context.close();
