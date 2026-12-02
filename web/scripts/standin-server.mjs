@@ -58,7 +58,6 @@ const mod = await import('data:text/javascript;base64,' + Buffer.from(bundle.out
 const tBundle = performance.now();
 
 const rt = await mod.createStandin(folder, undefined, hold === null ? undefined : Number(hold), undefined, process.argv.includes('--mission-a'));
-const tReady = performance.now();
 
 setInterval(() => {
   try {
@@ -68,6 +67,13 @@ setInterval(() => {
     console.error(e);
   }
 }, 100);
+
+// With Mission A, ready means processed too (as the tests' CPython rig waits): each core model live with a run complete.
+// The models step on the server's thread between its requests, so this no longer happens before the first answer.
+if (process.argv.includes('--mission-a')) {
+  for (let i = 0; i < 600 && !rt.models.runners.every((r) => r.phase === 'live' && r.completed.length); i++) await new Promise((r) => setTimeout(r, 100));
+}
+const tReady = performance.now();
 
 async function answer(req, res, body) {
   const u = new URL(req.url, `http://${req.headers.host ?? `127.0.0.1:${port}`}`);
