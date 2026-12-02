@@ -1086,6 +1086,9 @@ export class Runner {
       const t1 = Math.min(t0 + width, run.end);
       await m.process(api, ds, Math.max(t0, run.start), t1, run);
       run.next = t1;
+      // The server shares this thread: let the requests waiting for it (a display client's handshake) through between
+      // windows. Awaiting the in-process API alone never yields, so a model's run would hold every request until it ends.
+      await new Promise((r) => setTimeout(r, 0));
       const tenth = Math.floor(run.pct / DECILE);
       if (tenth > run.logged && run.next < run.end) {
         run.logged = tenth;
