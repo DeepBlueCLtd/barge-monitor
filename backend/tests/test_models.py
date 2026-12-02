@@ -9,12 +9,12 @@ import time
 import numpy as np
 import pytest
 
-from tests.helpers import Rig
+from barge.api import V
+from tests.helpers import Rig, task_id
 
 DC, SUM, AN = "urn:x-barge:process:data-cleanse", "urn:x-barge:process:summaries", "urn:x-barge:process:analysis"
 IMPORTER = "urn:x-barge:importer"
 CORE = ("data-cleanse", "summaries", "analysis")
-SWE = {"f": "application/swe+json"}
 
 
 @pytest.fixture(scope="module")
@@ -27,14 +27,29 @@ def rig(data_folder):
 
 
 def ds_of(r, uid, output, user=None):
-    sid = r.systems(user=user)[uid]
-    _, body, _ = r.get(f"/systems/{sid}/datastreams", {"limit": "1000"}, user=user)
-    return next((d for d in body["items"] if d["outputName"] == output), None)
+    try:
+        return r.ds(uid, output, user=user)
+    except StopIteration:
+        return None
 
 
 def rows(r, uid, output, params=None, user=None):
     d = ds_of(r, uid, output)
-    return r.obs(d["id"], {"limit": "100000", **(params or {})}, user=user)
+    return r.obs(d["id"], params, user=user)
+
+
+def fields(r, path, user=None):
+    props = r.get(f"{V}/{path}", user=user)[1]["properties"]
+    return props.get("fields") or props["resultSchema"]["fields"]
+
+
+def streams(r, user=None):
+    """Every Datastream and MultiDatastream the account reads: path -> (Thing uid, outputName)."""
+    out = {}
+    for kind in ("Datastreams", "MultiDatastreams"):
+        for d in r.get(f"{V}/{kind}", {"$top": "10000", "$expand": "Thing"}, user=user)[1]["value"]:
+            out[f"{kind}({d['@iot.id']})"] = (d["Thing"]["properties"]["uid"], d["properties"]["outputName"])
+    return out
 
 
 def runs(r, uid, a):
@@ -133,15 +148,12 @@ def test_at15_every_model_but_data_cleanse_reads_only_its_output(rig, data_folde
         inner = x.api._transport
 
         async def rec(method, path, headers, body, inner=inner, m=x.model.id):
-            if method == "GET" and "/observations" in path:
-                seen.setdefault(m, set()).add(path.split("/datastreams/")[1].split("/")[0])
+            if method == "GET" and "/Observations" in path:
+                seen.setdefault(m, set()).add(path.split("/v1.1/")[1].split("/")[0])
             return await inner(method, path, headers, body)
         x.api._transport = rec
     settle(r, lambda: live(r) and all(x.completed for x in local.runners))
-    owner = {}
-    sy = {i: u for u, i in r.systems().items()}
-    for d in r.get("/datastreams", {"limit": "1000"})[1]["items"]:
-        owner[d["id"]] = (sy[d["system@id"]], d["outputName"])
+    owner = streams(r)
     for m, ids in seen.items():
         read = {owner[i] for i in ids}
         others = {(u, o) for u, o in read if not u.startswith(f"urn:x-barge:process:{m}") and u != IMPORTER}
@@ -158,8 +170,8 @@ def test_at34_a_new_run_with_the_same_settings_publishes_the_same_outputs(rig):
     read; with the same settings its outputs are identical, whenever it ran."""
     a = rig.dataset("MISSION_A")
     before = runs(rig, DC, a)
-    st = rig.wait(rig.command(DC, "settings", {"spike_threshold": 6}).json()["id"])
-    assert [s["statusCode"] for s in st] == ["ACCEPTED", "COMPLETED"]
+    st = rig.wait(task_id(rig.command(DC, "settings", {"spike_threshold": 6})))
+    assert [s["code"] for s in st] == ["ACCEPTED", "COMPLETED"]
     second = f"data-cleanse-{a}-{len(before) + 1}"
     assert second in st[-1]["message"]
     settle(rig, lambda: runs(rig, DC, a).get(second, {}).get("status") == "complete")
@@ -170,7 +182,7 @@ def test_at34_a_new_run_with_the_same_settings_publishes_the_same_outputs(rig):
     for k in one:
         np.testing.assert_array_equal(one[k], two[k])
     # Another threshold is another result.
-    st = rig.wait(rig.command(DC, "settings", {"spike_threshold": 2}).json()["id"])
+    st = rig.wait(task_id(rig.command(DC, "settings", {"spike_threshold": 2})))
     third = f"data-cleanse-{a}-{len(before) + 2}"
     settle(rig, lambda: runs(rig, DC, a).get(third, {}).get("status") == "complete")
     three = blocks(rig, DC, f"cleaned-stern__{a}", third)
@@ -180,41 +192,39 @@ def test_at34_a_new_run_with_the_same_settings_publishes_the_same_outputs(rig):
 
 
 def test_a_bound_outside_the_control_stream_is_rejected_naming_it(rig):
-    st = rig.wait(rig.command(SUM, "settings", {"tendency_hours": 9}).json()["id"])
-    assert st[-1]["statusCode"] == "REJECTED" and "tendency_hours" in st[-1]["message"]
-    st = rig.wait(rig.command(AN, "clustering", {"algorithm": "A", "doi": "{}", "clusters": 4, "sensitivity": 5}).json()["id"])
-    assert st[-1]["statusCode"] == "REJECTED" and "doi" in st[-1]["message"]
+    st = rig.wait(task_id(rig.command(SUM, "settings", {"tendency_hours": 9})))
+    assert st[-1]["code"] == "REJECTED" and "tendency_hours" in st[-1]["message"]
+    st = rig.wait(task_id(rig.command(AN, "clustering", {"algorithm": "A", "doi": "{}", "clusters": 4, "sensitivity": 5})))
+    assert st[-1]["code"] == "REJECTED" and "doi" in st[-1]["message"]
 
 
 def test_at56_at57_co2_is_restricted_and_refused_to_a_sender_without_emissions(rig):
     a = rig.dataset("MISSION_A")
-    # AT-57: the friend (weather only) asks for CO₂: rejected by the model, whatever the client sent.
+    # AT-57: the friend (weather only) asks for CO₂ on the capability it sees: rejected by the model, whatever the
+    # client sent. The restricted capability, in the model's private Project, is absent to the friend.
     p = {"algorithm": "A", "doi": doi(rig, a, CO2), "clusters": 3, "sensitivity": 5}
-    st = rig.wait(rig.command(AN, "clustering", p, user="friend").json()["id"])
-    assert st[-1]["statusCode"] == "REJECTED" and st[-1]["message"] == "a requested source is not available"
-    # The analyst may: the run, its outputs and its runs entry are restricted (FR-112).
-    st = rig.wait(rig.command(AN, "clustering", p, user="analyst").json()["id"])
-    assert st[-1]["statusCode"] == "COMPLETED", st
+    st = rig.wait(task_id(rig.command(AN, "clustering", p, user="friend")))
+    assert st[-1]["code"] == "REJECTED" and st[-1]["message"] == "a requested source is not available"
+    assert AN + ":restricted" not in rig.systems(user="friend")
+    # The analyst may, on the restricted capability: the run, its outputs and its runs entry are restricted (FR-112).
+    st = rig.wait(task_id(rig.command(AN + ":restricted", "clustering", p, user="analyst")), user="analyst")
+    assert st[-1]["code"] == "COMPLETED", st
     rid = st[-1]["message"].split(": ")[1]
     settle(rig, lambda: any(e["run_id"] == rid and e["status"] == "complete" for e in rows(rig, AN + ":restricted", f"runs__{a}")))
     assert not any(e["run_id"] == rid for e in rows(rig, AN, f"runs__{a}"))
     assert any(x["run_id"] == rid for x in rows(rig, AN + ":restricted", f"clusters__{a}"))
-    # AT-56: no datastream whose contents the friend may read carries a CO₂ value or name; the restricted ones answer
-    # 403 to their observations (their titles and schemas may be known, D-351).
-    for d in rig.get("/datastreams", {"limit": "1000"}, user="friend")[1]["items"]:
-        if rig.get(f"/datastreams/{d['id']}/observations", {"f": "application/swe+json", "limit": "1"}, user="friend")[0] == 403:
-            continue
-        st, body, _ = rig.get(f"/datastreams/{d['id']}/schema", {"obsFormat": "application/swe+json"}, user="friend")
-        names = [f["name"] for f in body["recordSchema"]["fields"]]
-        assert not any("co2" in n for n in names), (d["outputName"], names)
-        assert "co2" not in d["outputName"], d["outputName"]
-        if d["outputName"].startswith("runs__"):
-            assert "co2" not in json.dumps(rig.obs(d["id"], {"limit": "10000"}, user="friend")).lower()
+    # AT-56: no datastream the friend sees carries a CO₂ value or name; the restricted ones are absent (404).
+    for path, (uid, out) in streams(rig, user="friend").items():
+        names = [f["name"] for f in fields(rig, path, user="friend")]
+        assert not any("co2" in n for n in names), (out, names)
+        assert "co2" not in out, out
+        if out.startswith("runs__"):
+            assert "co2" not in json.dumps(rig.obs(path, user="friend")).lower()
     for uid, out in ((DC + ":restricted", f"cleaned-co2-bow__{a}"), (SUM + ":restricted", f"summary-1min-co2-stern__{a}"),
                      (AN + ":restricted", f"runs__{a}")):
         d = ds_of(rig, uid, out)
-        assert rig.get(f"/datastreams/{d['id']}/observations", SWE, user="friend")[0] == 403
-        assert rig.get(f"/datastreams/{d['id']}/observations", SWE, user="analyst")[0] == 200
+        assert rig.get(f"{V}/{d['id']}/Observations", user="friend")[0] == 404
+        assert rig.get(f"{V}/{d['id']}/Observations", user="analyst")[0] == 200
 
 
 def test_at16_change_detection_and_clustering_recover_the_manifest_with_scores(rig):
@@ -227,7 +237,7 @@ def test_at16_change_detection_and_clustering_recover_the_manifest_with_scores(r
     p = {"algorithm": "B", "doi": doi(rig, a, [{"system": "urn:x-barge:sensor:bow", "output": "weather",
                                                  "fields": ["air_temperature", "relative_humidity", "pressure"]}]),
          "clusters": 4, "sensitivity": 5}
-    st = rig.wait(rig.command(AN, "clustering", p).json()["id"])
+    st = rig.wait(task_id(rig.command(AN, "clustering", p)))
     rid = st[-1]["message"].split(": ")[1]
     settle(rig, lambda: runs(rig, AN, a).get(rid, {}).get("status") == "complete")
     run = runs(rig, AN, a)[rid]
@@ -242,12 +252,12 @@ def test_at13_a_new_model_registers_and_processes_every_dataset(rig):
     a = rig.dataset("MISSION_A")
     runner = rig.rt.local.add(example_new_model.MODEL())
     settle(rig, lambda: runner.phase == "live" and runner.completed)
-    subs = rig.get(f"/systems/{rig.sid('models')}/subsystems", {"f": "application/sml+json"})[1]["items"]
-    assert "urn:x-barge:process:new-model-1" in {s["uniqueId"] for s in subs}
+    kids = rig.get(f"{V}/Things", {"$filter": "properties/parent eq 'urn:x-barge:process:models'"})[1]["value"]
+    assert "urn:x-barge:process:new-model-1" in {t["properties"]["uid"] for t in kids}
     d = ds_of(rig, "urn:x-barge:process:new-model-1", f"wind-chill__{a}")
-    fields = rig.get(f"/datastreams/{d['id']}/schema", {"obsFormat": "application/swe+json"})[1]["recordSchema"]["fields"]
-    assert [(f["name"], f["type"]) for f in fields] == [("time", "Time"), ("run_id", "Text"), ("wind_chill", "Quantity")]
-    obs = rig.obs(d["id"], {"limit": "100000"})
+    got = [(f["name"], f["type"]) for f in fields(rig, d["id"])]
+    assert got == [("run_id", "Text"), ("wind_chill", "Quantity")]
+    obs = rig.obs(d["id"])
     assert len(obs) == 1440 and isinstance(obs[0]["wind_chill"], float)
     assert rows(rig, "urn:x-barge:process:new-model-1", f"runs__{a}")[-1]["status"] == "complete"
     rig.rt.local.runners.remove(runner)
@@ -267,9 +277,8 @@ def test_at61_a_new_model_cannot_read_co2(rig):
     async def go():
         ok = await api.find(DC, f"cleaned-bow__{a}")
         await api.read(ok, 1933286400, 1933290000)
-        bad = await api.find(DC + ":restricted", f"cleaned-co2-bow__{a}")
-        with pytest.raises(csmodel.Refused):
-            await api.read(bad, 1933286400, 1933290000)
+        # Its CO₂ output is in Data cleanse's private Project: absent to this account, not even found.
+        assert await api.find(DC + ":restricted", f"cleaned-co2-bow__{a}") is None
     loop.run_until_complete(go())
 
 
@@ -287,14 +296,14 @@ def test_at14_a_failing_model_leaves_the_rest_running(rig):
         rig.step()
     assert broken.phase == "failed" and "a bug in a new model" in broken.detail
     assert all(x.phase == "live" for x in rig.rt.local.runners if x is not broken)
-    assert rig.get("/")[0] == 200
+    assert rig.get(V)[0] == 200
     assert "urn:x-barge:process:new-model-2" in rig.systems()  # it registered first
     rig.rt.local.runners.remove(broken)
 
 
 def test_importing_a_dataset_starts_runs_on_it_and_a_restart_starts_none(rig):
-    st = rig.wait(rig.command(IMPORTER, "import", {"action": "import", "file": "MISSION_C_20310421.csv"}).json()["id"])
-    assert st[-1]["statusCode"] == "COMPLETED"
+    st = rig.wait(task_id(rig.command(IMPORTER, "import", {"action": "import", "file": "MISSION_C_20310421.csv"})))
+    assert st[-1]["code"] == "COMPLETED"
     c = rig.dataset("MISSION_C")
     settle(rig, lambda: live(rig) and all(runs(rig, u, c).get(f"{m}-{c}-1", {}).get("status") == "complete"
                                           for u, m in ((DC, "data-cleanse"), (SUM, "summaries"), (AN, "analysis"))))

@@ -11,8 +11,10 @@ It reads only Data cleanse's output (AT-15), from Data cleanse's latest complete
 Three clustering algorithms, unnamed on screen: A k-means (numpy), B a Gaussian mixture and C agglomerative
 Ward clustering (scikit-learn). Each run is scored by the demonstrator's referee (FR-37) and its changes,
 clusters and correlation are **appended** under its ``run_id`` (FR-28a). A run whose sources include CO₂ is
-published only under the restricted subsystem, its runs-log entry too (FR-112); a command naming CO₂ from a
-sender whose role lacks emissions is REJECTED (FR-112a), the role looked up in the delivered assignment.
+published only under the restricted Thing, its runs-log entry too (FR-112). A Task naming CO₂ is carried out
+only when it came on the ``clustering`` capability of that restricted Thing, which only accounts allowed CO₂
+can see and task (its private Project); on the open capability it is REJECTED (FR-112a). A SensorThings Task
+carries no sender, so the server's Projects decide, not the model.
 """
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ import re
 import numpy as np
 
 import methods
-from csmodel import (CO2_ROLES, SENSORS, Model, Rejected, category, dataset_id, from_iso, quantity, record, text,
+from csmodel import (SENSORS, Model, Rejected, category, dataset_id, from_iso, quantity, record, text,
                      time_field)
 
 KMEANS_SEED = 20310407  # Analysis's own named stream (FR-14)
@@ -84,6 +86,7 @@ class Analysis(Model):
     uses_co2 = True
     restricted_runs = True  # a run whose selection includes CO₂ is logged under the restricted subsystem (FR-112)
     control = ("clustering", "controlstreams/analysis-clustering.json")
+    restricted_control = True  # Tasks naming CO₂ come on the restricted Thing's capability (FR-112a)
     defaults = DEFAULT
     runs_master = "runs-analysis.json"
 
@@ -152,8 +155,8 @@ class Analysis(Model):
                 isinstance(s, dict) and s.get("system") and s.get("output") and isinstance(s.get("fields"), list)
                 and s["fields"] for s in srcs):
             raise Rejected("doi.sources must name at least one source with its system, output and fields")
-        if names_co2(srcs) and api.role_of(cmd.get("sender") or "") not in CO2_ROLES:
-            raise Rejected("a requested source is not available")  # FR-112a: whatever the client sent
+        if names_co2(srcs) and not cmd.get("restricted"):
+            raise Rejected("a requested source is not available")  # FR-112a: CO₂ only on the restricted capability
         if any(reading(s, f) is None for s in srcs for f in s["fields"]):
             raise Rejected("a requested source is not available")
 

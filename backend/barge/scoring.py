@@ -81,7 +81,7 @@ def referee(kind: str, payload: dict) -> dict:
     """The demonstrator's referee (scaffolding, FR-37): a model's result scored against the data folder's world,
     outside the model. Times are Unix seconds (4.7); the world counts from its epoch. Raises ``KeyError``,
     ``TypeError`` or ``ValueError`` for a payload it cannot read, ``LookupError`` for a kind it does not score.
-    Served by the demonstrator's server at ``/demonstrator/referee/{kind}``; beside OpenSensorHub, by the AT-32
+    Served by the demonstrator's server at ``/demonstrator/referee/{kind}``; beside FROST-Server, by the AT-32
     harness (D-347)."""
     from . import config as C
 

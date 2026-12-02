@@ -322,6 +322,8 @@ interface ReplayClock {
 
 ## 9. The server: behaviour both stand-ins must have (FR-06c, PR-05, PR-06)
 
+> **Superseded by `docs/sta-subset.md` (ADR 0011, 2026-12-01).** The stand-ins now behave as a configured FROST-Server speaking SensorThings; this section records the OpenSensorHub behaviour it replaced.
+
 ### 9.1 Behaving as a stock OpenSensorHub
 
 - Identifiers are opaque (§6).
@@ -808,6 +810,8 @@ folder of the same site (D-272), and `?idle=<seconds>` shortens the display clie
     not shown before login or with no dataset open).
 
 ## 14. Open with the OpenSensorHub team (4.7)
+
+> **Closed by ADR 0011 (2026-12-01):** OpenSensorHub is no longer the data server. FROST-Server's open points are in `docs/findings/FINDING-2026-12-01-frost-gate.md`.
 
 The stand-ins behave as the **configured** OpenSensorHub is expected to. Each row is to be
 confirmed with the OpenSensorHub team. **OpenSensorHub is the reference** (PR-06): when an

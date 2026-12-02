@@ -83,7 +83,7 @@ function ImporterDetail() {
   return (
     <>
       <h3>Catalogue</h3>
-      <p>The importer's <code>catalogue</code> datastream: one observation per file at each change of status; the latest per file is its status. Its <code>import</code> control stream takes <code>action</code> (import or rescan) and <code>file</code>, pushed to it by the server.</p>
+      <p>The importer's <code>catalogue</code> datastream: one observation per file at each change of status; the latest per file is its status. Its <code>import</code> tasking capability takes <code>action</code> (import or rescan) and <code>file</code>, delivered to it over MQTT.</p>
       <table className="letters-table" data-testid="importer-catalogue">
         <thead><tr><th>File</th><th>Status</th><th>Dataset</th></tr></thead>
         <tbody>
@@ -98,7 +98,7 @@ function ImporterDetail() {
       </table>
       <p className="live" data-testid="import-rate">{rate
         ? `Last import: ${rate.file}, ${rate.rows.toLocaleString('en-GB')} rows in ${rate.seconds.toFixed(2)} s, `
-          + `${Math.round(rate.rows_per_s).toLocaleString('en-GB')} rows/s${rate.silent ? ' (silently, at startup)' : ''}. Written in bulk, inside the server.`
+          + `${Math.round(rate.rows_per_s).toLocaleString('en-GB')} rows/s${rate.silent ? ' (silently, at startup)' : ''}. Written in bulk, into the database.`
         : 'No import measured yet.'}</p>
       <p className="hint" data-testid="silent-import">Mission A was imported silently at load, before the server took requests, and was not drawn (FR-15): nothing persists between visits. After Reset instance it is not imported again until the page is reloaded.</p>
       <h3>Column mapping</h3>

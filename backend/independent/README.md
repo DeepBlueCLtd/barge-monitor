@@ -1,20 +1,16 @@
 # Independent clients and servers
 
-`oshconnect_browse.py` (AT-05) browses the server with OSHConnect-Python. `at32_osh.py` (AT-32)
-runs the contract suite straight against a stock OpenSensorHub configured by `osh_server.py`.
+`sta_browse.py` (AT-05) browses the server with FROST's own Python client, `frost_sta_client`.
+`at32_frost.py` (AT-32) runs the contract suite straight against a stock FROST-Server 2.8.3
+configured by `deploy/frost/` (ADR 0011, `docs/sta-subset.md`).
 
-## Building OpenSensorHub for AT-32
+## Running AT-32
 
-AT-32 needs `osh-core` 2.0.4, commit `75bb094`, built from source (Java 17 or later):
+    docker compose -f deploy/frost/docker-compose.yml up -d
+    python scripts/build_data_folder.py
+    pip install paho-mqtt==2.2.0 "psycopg[binary]==3.3.9"
+    python backend/independent/at32_frost.py --copy --json at32-frost-results.json
 
-    git clone https://github.com/opensensorhub/osh-core
-    cd osh-core && git checkout 75bb094
-    ./gradlew installDist -x test -x javadoc
-
-Then pass the build to the suite:
-
-    python backend/independent/at32_osh.py --osh <osh-core>/build/install/osh-core --json at32-osh-results.json
-
-The `at32` workflow does the same on demand. The original OpenSensorHub spike (ADR 0005, D-114),
-its configuration and its results were removed from the tree; read them at commit `2ddcbb5`
-under `backend/spike/`.
+`--copy` imports through the bulk path (COPY into FROST's database); without it, through the API.
+The `at32` workflow does the same on demand. The OpenSensorHub harness (`at32_osh.py`,
+`osh_server.py`, `oshconnect_browse.py`) was removed with ADR 0011; read it at commit `183759f`.

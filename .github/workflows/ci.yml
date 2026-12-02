@@ -1,6 +1,6 @@
 # Tests: the backend in CPython (contract suite under uvicorn, acceptance
-# tests), the vocabulary gate, independent
-# Connected Systems clients (AT-16), the web build and the browser tests.
+# tests), the vocabulary gate, an independent
+# SensorThings client (AT-05), the web build and the browser tests.
 #
 # Cost on pull requests (see the e2e notes on the web job):
 #   - a newer push to the same PR cancels the older run;
@@ -77,7 +77,7 @@ jobs:
         run: python scripts/vocab_gate.py .
 
   independent-clients:
-    # AT-05, in an environment of its own: OSHConnect pins its own library versions.
+    # AT-05, in an environment of its own: Fraunhofer IOSB's SensorThings client pins its own library versions.
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
@@ -86,10 +86,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - run: pip install numpy==2.2.5 scipy==1.14.1 scikit-learn==1.7.0 fastapi==0.116.1 uvicorn==0.32.1 "oshconnect==0.5.5a1"
+      - run: pip install numpy==2.2.5 scipy==1.14.1 scikit-learn==1.7.0 fastapi==0.116.1 uvicorn==0.32.1 frost_sta_client==1.1.53
       - name: The data folder, so that an imported dataset is browsed too (FR-15)
         run: python scripts/build_data_folder.py
-      - run: python backend/independent/oshconnect_browse.py
+      - run: python backend/independent/sta_browse.py
 
   web:
     # The browser tests take most of the time, so they are split over two runners (Playwright --shard).

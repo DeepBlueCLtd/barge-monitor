@@ -8,59 +8,65 @@ import asyncio
 
 import pytest
 
-from barge.api import ServerUnavailable
-from tests.helpers import Rig
+from barge.api import V, ServerUnavailable
+from tests.helpers import Rig, task_id
 
 
 def ids(r):
+    """``outputName@thing`` -> the datastream's path, for every Datastream and MultiDatastream."""
     names = {i: u.rsplit(":", 1)[-1] for u, i in r.systems().items()}
-    return {d["outputName"] + "@" + names[d["system@id"]]: d["id"] for d in r.get("/datastreams")[1]["items"]}
+    out = {}
+    for kind in ("Datastreams", "MultiDatastreams"):
+        for d in r.get(f"{V}/{kind}", {"$top": "10000", "$expand": "Thing"})[1]["value"]:
+            out[d["properties"]["outputName"] + "@" + names[d["Thing"]["@iot.id"]]] = f"{kind}({d['@iot.id']})"
+    return out
 
 
-def cs_of(r, system):
-    return next(c["id"] for c in r.get("/controlstreams")[1]["items"] if c["system@id"] == r.sid(system))
+def schema(r, path):
+    props = r.get(f"{V}/{path}")[1]["properties"]
+    return [f["name"] for f in (props.get("fields") or props.get("resultSchema", {}).get("fields", []))]
 
 
-def schema(r, dsid):
-    return [f["name"] for f in r.get(f"/datastreams/{dsid}/schema", {"obsFormat": "application/swe+json"})[1]["recordSchema"]["fields"]]
+def profile(r):
+    t = r.get(f"{V}/Things", {"$filter": "properties/uid eq 'urn:x-barge:profile'"})[1]["value"][0]
+    return t["properties"].get("profile") if t["properties"].get("claimed", True) else None
 
 
 def test_at07_server_side_profile_claim_is_honest_unless_misconfigured(data_folder):
-    """The 4.7 template's essentials are per dataset: met for the claim by some dataset (D-301). A misconfigured
-    server (D-210) serves the catalogue without ``status`` and claims the profile all the same."""
+    """The 4.7 template's essentials are per dataset: met for the claim by some dataset (D-301). The claim is the
+    profile Thing's ``properties/claimed``. A misconfigured server (D-210) serves the catalogue without ``status``
+    and declares the profile all the same."""
     r = Rig(folder=data_folder)
-    conf = lambda: r.get("/conformance")[1]["conformsTo"]
-    pid = r.get("/profile.json")[1]["id"]
-    assert pid in conf()
+    assert profile(r)
     cat = r.ds("importer", "catalogue")["id"]
     assert "status" in schema(r, cat)
     r.rt.set_field("air_temperature", False)
     r.rt.restart_server(); r.ready()
-    assert pid not in conf()  # an honest server drops the claim it cannot meet
+    assert profile(r) is None  # an honest server drops the claim it cannot meet
     r.rt.set_field("air_temperature", True)
     r.rt.set_profile_lie(True)
     r.rt.restart_server(); r.ready()
-    assert pid in conf()  # a misconfigured server claims it anyway: the client must catch this (AT-08)
+    assert profile(r)  # a misconfigured server claims it anyway: the client must catch this (AT-08)
     assert "status" not in schema(r, cat)
     assert all("status" not in o for o in r.obs(cat, {"limit": "10"}))
     r.rt.set_profile_lie(False)
     r.rt.restart_server(); r.ready()
-    assert "status" in schema(r, cat) and pid in conf()
+    assert "status" in schema(r, cat) and profile(r)
 
 
 def test_at10_restart_server_answers_nothing_while_starting_and_nothing_is_lost(data_folder):
     """4.7, §9.1: no 503 and no instance identifier; while starting, the server answers nothing."""
     r = Rig(folder=data_folder)
     a = r.dataset("MISSION_A")
-    st, _, resp = r.get("/")
+    st, _, resp = r.get(V)
     assert st == 200 and "x-server-instance" not in resp.headers and "etag" not in resp.headers
     before = ids(r)
     obs = r.obs(before[f"weather__{a}@bow"], {"limit": "100"})
     r.rt.restart_server()
     with pytest.raises(ServerUnavailable):  # in the browser the relay reports a network failure
-        r.get("/datastreams")
+        r.get(f"{V}/MultiDatastreams")
     r.ready()
-    st, _, resp = r.get("/")
+    st, _, resp = r.get(V)
     assert st == 200 and "x-server-instance" not in resp.headers
     assert ids(r) == before  # the same resources, under the same identifiers: they outlive the restart (D-11)
     assert r.obs(before[f"weather__{a}@bow"], {"limit": "100"}) == obs
@@ -74,17 +80,17 @@ def test_at11_server_down_is_no_answer_and_up_again():
     while not b.rt.running:
         b.rt.tick()
     b.control("down")
-    assert asyncio.run(b.handle("GET", "/", "", None, "")) is None
+    assert asyncio.run(b.handle("GET", V, "", None, "")) is None
     from barge.local_models import LocalModels, csmodel
 
     with pytest.raises(csmodel.Unavailable):  # a model gets no answer either, and tries again on its next step
-        asyncio.run(LocalModels(b.rt, classes=())._transport("GET", "/systems", {}, None))
+        asyncio.run(LocalModels(b.rt, classes=())._transport("GET", f"{V}/Things", {}, None))
     with pytest.raises(csmodel.Unavailable):  # nor does a subscription
-        asyncio.run(LocalModels(b.rt, classes=())._stream("/controlstreams/x/commands?subscribe=1", {}, True))
+        asyncio.run(LocalModels(b.rt, classes=())._stream("v1.1/TaskingCapabilities(1)/Tasks", {}))
     b.control("up")
     while not b.rt.running:
         b.rt.tick()
-    st, headers, _ = asyncio.run(b.handle("GET", "/", "", None, ""))
+    st, headers, _ = asyncio.run(b.handle("GET", V, "", None, ""))
     assert st == 401  # it answers again: without credentials, 401
 
 
@@ -130,17 +136,15 @@ def test_at18_capture_changes_nothing_and_every_boundary_is_tapped(data_folder):
         r.rt.tap.drain()
         a = r.dataset("MISSION_A")
         cmd = r.command("urn:x-barge:importer", "import", {"action": "import", "file": "MISSION_C_20310421.csv"})
-        r.wait(cmd.json()["id"], steps=2000)
-        r.request("POST", f"/controlstreams/{cs_of(r, 'data-cleanse')}/commands", json={"parameters": {"spike_threshold": 5}})
+        r.wait(task_id(cmd), steps=2000)
+        r.command("urn:x-barge:process:data-cleanse", "settings", {"spike_threshold": 5})
         r.rt.local.settle()
         r.step(50)
         c = r.dataset("MISSION_C")
-        out = [r.get(f"/datastreams/{r.ds('bow', f'weather__{a}')['id']}/observations",
-                     {"limit": "50", "f": "application/swe+json"})[2].content,
-               r.get(f"/datastreams/{r.ds('stern', f'weather__{c}')['id']}/observations",
-                     {"limit": "50", "f": "application/swe+json"})[2].content,
-               r.get(f"/datastreams/{r.ds('summaries', f'summary-1min-bow__{a}')['id']}/observations",
-                     {"limit": "50", "f": "application/swe+json"})[2].content]
+        q = {"$top": "50", "$resultFormat": "dataArray", "$orderby": "phenomenonTime asc"}
+        out = [r.get(f"{V}/{r.ds('bow', f'weather__{a}')['id']}/Observations", q)[2].content,
+               r.get(f"{V}/{r.ds('stern', f'weather__{c}')['id']}/Observations", q)[2].content,
+               r.get(f"{V}/{r.ds('summaries', f'summary-1min-bow__{a}')['id']}/Observations", q)[2].content]
         bodies.append(out)
         msgs = r.rt.tap.drain()
         if capture:

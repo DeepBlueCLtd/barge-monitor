@@ -5,9 +5,9 @@
 // password, walking away, an overlapping file, a crafted request). The display client is
 // driven as a viewer would drive it. Reused from the withdrawn 4.6 build (8157eef), read
 // against 4.7: no replay controller, so no "rate above the models" demo; no gateway, so the
-// crafted request is refused with 403. The system's Pause (D-362) is resumed before each step and before
+// crafted request finds nothing (404: absent). The system's Pause (D-362) is resumed before each step and before
 // "Put everything back", and waits (disabled, saying why) while a step runs; slow motion is kept.
-import { commandOutcomes, StatusReport } from '../client/http';
+import { commandOutcomes, locatedId, StatusReport, V } from '../client/http';
 import { CatalogueEntry, clientSession } from '../client/session';
 import { API_BASE, IDLE_LOCK_MS } from '../config';
 import { DEMO_LOGINS } from './demoAccounts';
@@ -125,42 +125,47 @@ async function craftedRequest(): Promise<string> {
   // The demonstrator, not the client, knows where CO₂ is: it looks, as the owner, quietly (a god's-eye view, FR-68a).
   const quiet = { authorization: auth('owner'), 'x-tap-quiet': '1' };
   const j = async (path: string, headers: Record<string, string>) => (await fetch(API_BASE + path, { headers, cache: 'no-store' })).json();
-  const systems = (await j('systems?searchMembers=true&f=application/sml%2Bjson&limit=1000', quiet)).items as { id: string; uniqueId: string }[];
-  const co2 = systems.find((s) => /:sensor:bow:co2$/.test(s.uniqueId));
+  const q = (o: Record<string, string>) => '?' + new URLSearchParams(o).toString();
+  const things = (await j(`${V}Things${q({ $top: '1000', $orderby: 'id asc' })}`, quiet)).value as { '@iot.id': number; properties: { uid: string } }[];
+  const co2 = things.find((s) => /:sensor:bow:co2$/.test(s.properties?.uid ?? ''));
   const dataset = clientSession.clock.state.value?.dataset ?? '';
-  const ds = co2 ? ((await j(`systems/${co2.id}/datastreams?limit=1000`, quiet)).items as { id: string; outputName: string }[])
-    .find((d) => d.outputName === `co2__${dataset}`) : null;
+  const ds = co2 ? ((await j(`${V}Things(${co2['@iot.id']})/MultiDatastreams${q({ $top: '1000' })}`, quiet)).value as { '@iot.id': number; properties: { outputName: string } }[])
+    .find((d) => d.properties.outputName === `co2__${dataset}`) : null;
   const chain = `crafted-${Date.now()}`;
   const friend = { authorization: auth('friend'), 'x-tap-chain': chain };
-  const r1 = ds ? await fetch(API_BASE + `datastreams/${ds.id}/observations?f=application/swe%2Bjson&limit=5`, { headers: friend, cache: 'no-store' }) : null;
-  // A clustering command naming CO₂, as the friend, with a data of interest as the client's records name it (§11).
-  const cs = ((await j('controlstreams?limit=1000', quiet)).items as { id: string; inputName: string }[]).find((c) => c.inputName === 'clustering');
+  const r1 = ds ? await fetch(API_BASE + `${V}MultiDatastreams(${ds['@iot.id']})/Observations${q({ $top: '5' })}`, { headers: friend, cache: 'no-store' }) : null;
+  // A clustering Task naming CO₂, as the friend, on the capability the friend can see (the open one: the restricted
+  // one is in Analysis's private Project), with a data of interest as the client's records name it (§11).
+  const caps = (await j(`${V}TaskingCapabilities${q({ $top: '1000', $expand: 'Thing' })}`, { authorization: auth('friend'), 'x-tap-quiet': '1' }))
+    .value as { '@iot.id': number; properties: { inputName: string }; Thing: { '@iot.id': number } }[];
+  const cap = caps.find((c) => c.properties?.inputName === 'clustering');
+  const status = cap ? ((await j(`${V}Things(${cap.Thing['@iot.id']})/Datastreams${q({ $filter: "properties/outputName eq 'status'" })}`, quiet)).value ?? [])[0] : null;
   const e = clientSession.catalogue.value.find((x) => x.dataset === dataset);
   const t0 = clientSession.clock.state.value?.start ?? 0;
   const iso = (t: number) => new Date(t * 1000).toISOString().replace('.000Z', 'Z');
   const doi = { version: 1, label: 'crafted', dataset: e ? { file: e.file, size: e.size, modified: e.modified, sha256: e.sha256 } : dataset,
     start: iso(t0), end: iso(t0 + 3600), resolution: 'PT1M', aggregation: 'as-stored',
     sources: [{ system: 'urn:x-barge:sensor:bow:co2', output: 'co2', fields: ['co2'] }] };
-  const sentAt = Date.now() - 1000;
-  let verdict = 'no clustering control stream found';
-  if (cs) {
-    void fetch(API_BASE + `controlstreams/${cs.id}/commands`, {
+  let verdict = 'no clustering capability found';
+  if (cap && status) {
+    const r = await fetch(API_BASE + `${V}TaskingCapabilities(${cap['@iot.id']})/Tasks`, {
       method: 'POST', headers: { ...friend, 'content-type': 'application/json' },
-      body: JSON.stringify({ parameters: { algorithm: 'A', doi: JSON.stringify(doi), clusters: 3, sensitivity: 5 } }),
-    }).catch(() => undefined);
-    verdict = 'no answer from the model yet';
-    for (let i = 0; i < 60; i++) {
+      body: JSON.stringify({ taskingParameters: { algorithm: 'A', doi: JSON.stringify(doi), clusters: 3, sensitivity: 5 } }),
+    }).catch(() => null);
+    const task = locatedId(r?.headers.get('location') ?? null);
+    verdict = task === null ? `the Task was refused (${r?.status ?? 'no answer'})` : 'no answer from the model yet';
+    for (let i = 0; task !== null && i < 60; i++) {
       await sleep(500);
-      const st = (await j(`controlstreams/${cs.id}/status?limit=10000`, quiet)).items as StatusReport[];
-      // The outcome is the latest report other than PENDING (D-199).
-      const mine = [...commandOutcomes(st).values()].filter((x) => Date.parse(x.reportTime ?? '') >= sentAt && (x.statusCode === 'REJECTED' || x.statusCode === 'COMPLETED'));
-      if (mine.length) {
-        verdict = `${mine[0].statusCode}: ${mine[0].message ?? ''}`;
+      const rows = ((await j(`${V}Datastreams(${status['@iot.id']})/Observations${q({ $filter: `result/task eq ${task}`, $orderby: 'id asc' })}`, quiet)).value ?? [])
+        .map((o: { result: StatusReport }) => o.result) as StatusReport[];
+      const out = commandOutcomes(rows).get(task);
+      if (out && (out.code === 'REJECTED' || out.code === 'COMPLETED')) {
+        verdict = `${out.code}: ${out.message ?? ''}`;
         break;
       }
     }
   }
-  return `Asked for CO₂ by its identifier, the server answered ${r1 ? r1.status : 'nothing'}${r1?.status === 403 ? ' (Forbidden)' : ''}. The command naming CO₂: ${verdict}.`;
+  return `Asked for CO₂ by its identifier, the server answered ${r1 ? r1.status : 'nothing'}${r1?.status === 404 ? ' (Not Found: a restricted datastream is absent)' : ''}. The Task naming CO₂: ${verdict}.`;
 }
 
 export const DEMOS: Demo[] = [
@@ -282,17 +287,17 @@ export const DEMOS: Demo[] = [
         clientSession.restart();
         await loggedIn('friend');
       },
-      watch: 'The same build and the same dataset. The friend’s handshake may read each CO₂ stream’s title and schema, but is refused (403) its observations, so no chip, view, Favourite or source names CO₂, and none of the client’s own messages carries a CO₂ value. A stream’s title may be known, not its contents (D-351). The flowchart still shows the models’ CO₂ traffic: it is a god’s-eye view.',
+      watch: 'The same build and the same dataset. The CO₂ analysers and their datastreams are in a Project the friend has no role in, so the server leaves them out of every listing: no chip, view, Favourite or source names CO₂, and none of the client’s own messages carries a CO₂ value. The flowchart still shows the models’ CO₂ traffic: it is a god’s-eye view.',
     }],
   },
   {
-    id: 'crafted', title: 'The friend asks for CO₂', shows: 'A crafted request: 403 from the server, and a command naming CO₂ rejected',
+    id: 'crafted', title: 'The friend asks for CO₂', shows: 'A crafted request: 404 from the server, and a Task naming CO₂ rejected',
     steps: [{
       label: 'Send the crafted requests as the friend', run: async () => {
         await loggedIn('friend');
         return craftedRequest();
       },
-      watch: 'The friend asks for a CO₂ datastream by its identifier, copied from somewhere, and sends a clustering command naming CO₂. The server answers 403: the friend may not read it. The model rejects the command, saying only that a requested source is not available.',
+      watch: 'The friend asks for a CO₂ datastream by its identifier, copied from somewhere, and sends a clustering Task naming CO₂. The server answers 404: to the friend the datastream does not exist. The Task can only go to the open clustering capability, and the model rejects it there, saying only that a requested source is not available.',
     }],
   },
 ];

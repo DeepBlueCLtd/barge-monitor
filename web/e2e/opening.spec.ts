@@ -31,8 +31,8 @@ const ROW_IDS = ['client', 'models', 'importer', ...SUBS, 'scilibs', 'folder'];
 const GONE = /gateway|replay controller|freeze|\beight\b/i;
 
 /** D-363: the entities the Open Standards tree labels. */
-const ENTITIES = ['System', 'Subsystems', 'Datastreams', 'Schema', 'Observations', 'Control streams', 'Commands', 'Command status',
-  'Deployments', 'Procedures', 'Sampling features', 'Properties'];
+const ENTITIES = ['Thing', 'MultiDatastreams', 'Schema', 'Observations', 'Sensor', 'Datastreams', 'Tasking capabilities', 'Tasks', 'Actuator',
+  'Locations', 'Features of interest', 'Observed properties', 'Projects'];
 /** D-363: the only digits allowed on the page, and only in the Open Standards view: its periods and the standard's part numbers. */
 const STANDARDS_DIGITS = /\b(?:(?:19|20)\d0s|20\d\d|Part [12])\b/g;
 
@@ -264,10 +264,10 @@ for (const backend of BACKENDS) {
       await expect(page.getByTestId('opening-lead')).toHaveText(LEAD);
       expect(await page.getByTestId('opening-table').locator('tbody tr').evaluateAll((rs) => rs.map((r) => r.getAttribute('data-testid')))).toEqual(ROW_IDS.map((id) => `row-${id}`));
       for (const id of ROW_IDS) expect((await page.getByTestId(`row-${id}`).locator('td').nth(1).innerText()).trim()).not.toBe('');
-      await expect(page.getByTestId('row-sub-permissions')).toContainText('Who may see and change what');
+      await expect(page.getByTestId('row-sub-permissions')).toContainText('who may see, create and task what');
       await expect(page.getByTestId('written-either-way')).toHaveCount(0);
       // The table itself says nothing of what is written or adopted: there is no such column yet.
-      expect(await page.getByTestId('opening-table').innerText()).not.toMatch(/written by us|adopted|unchanged|OpenSensorHub/i);
+      expect(await page.getByTestId('opening-table').innerText()).not.toMatch(/written by us|adopted|unchanged|FROST/i);
       await expect(page.getByTestId('tick')).toHaveCount(0);
       expect(await page.locator('body').innerText()).not.toMatch(GONE);
       await noGold();
@@ -392,40 +392,34 @@ for (const backend of BACKENDS) {
       await expect(page.getByTestId('card-server')).toHaveCount(0);
       await expect.poll(() => page.getByTestId('mock-icon').count(), { timeout: 10_000 }).toBeGreaterThan(0);
       expect(await status()).toBe(before);
-      // The history: short, oldest first, from Sensor Web Enablement to Connected Systems and OpenSensorHub.
+      // The history: short, oldest first, from Sensor Web Enablement to SensorThings and FROST-Server.
       const history = page.getByTestId('standards-history');
-      await expect(history.locator('li')).toHaveCount(4);
+      await expect(history.locator('li')).toHaveCount(5);
       const text = (await history.innerText()).replace(/\s+/g, ' ');
-      const order = ['Sensor Web Enablement', 'SensorML', 'Observations & Measurements', 'SOS', 'SPS', 'OGC API family', 'OGC API – Features',
-        'OGC API – Connected Systems', 'Part 1', 'Part 2', 'OpenSensorHub'];
+      const order = ['Sensor Web Enablement', 'SensorML', 'Observations & Measurements', 'SOS', 'SPS', 'OGC SensorThings API', 'MQTT',
+        'Part 1', 'Part 2', 'MultiDatastreams', 'FROST-Server'];
       for (const w of order) expect(text, w).toContain(w);
       expect(order.map((w) => text.indexOf(w))).toEqual(order.map((w) => text.indexOf(w)).sort((a, b) => a - b));
-      // The Connected Systems overview image, served by the site itself and loaded.
-      const img = page.getByTestId('standards-overview').locator('img');
-      await expect(img).toHaveAttribute('alt', 'Connected Systems ecosystem overview');
-      await img.scrollIntoViewIfNeeded();
-      await expect.poll(() => img.evaluate((i: HTMLImageElement) => i.complete && i.naturalWidth)).toBeGreaterThan(0);
       // The tree: an inline SVG image with a title and a description, every entity labelled and readable.
       const tree = page.getByTestId('standards-tree');
       await expect(tree).toBeVisible();
       expect(await tree.evaluate((e) => e.tagName.toLowerCase())).toBe('svg');
       await expect(tree).toHaveAttribute('role', 'img');
-      expect(await tree.locator('title').textContent()).toMatch(/Connected Systems/);
+      expect(await tree.locator('title').textContent()).toMatch(/SensorThings/);
       expect((await tree.locator('desc').textContent())!.length).toBeGreaterThan(80);
       const label = await tree.evaluate((e) => (e.getAttribute('aria-labelledby') ?? '').split(' ').map((id) => document.getElementById(id)?.textContent ?? '').join(' '));
-      expect(label).toMatch(/Connected Systems/);
-      expect(await tree.locator('[data-entity]').evaluateAll((els) => els.map((e) => e.getAttribute('data-entity')))).toEqual(
-        ['System', 'Subsystems', 'Datastreams', 'Schema', 'Observations', 'Control streams', 'Commands', 'Command status', 'Deployments', 'Procedures', 'Sampling features', 'Properties']);
+      expect(label).toMatch(/SensorThings/);
+      expect(await tree.locator('[data-entity]').evaluateAll((els) => els.map((e) => e.getAttribute('data-entity')))).toEqual(ENTITIES);
       for (const name of ENTITIES) {
         const t = tree.locator(`[data-entity="${name}"] > text`).first();
         expect((await t.textContent())!.toLowerCase(), name).toBe(name.toLowerCase());
         const b = (await t.boundingBox())!;
         expect(b.height, `${name} is readable`).toBeGreaterThanOrEqual(11);
       }
-      // The tree's shape: what hangs from a System, and what is Part 1 and what is Part 2.
+      // The tree's shape: what hangs from a Thing, and what is Part 1 and what is Part 2.
       const part = (name: string) => tree.locator(`[data-entity="${name}"]`).first().getAttribute('data-part');
-      for (const n of ['System', 'Subsystems', 'Deployments', 'Procedures', 'Sampling features', 'Properties']) expect(await part(n), n).toBe('p1');
-      for (const n of ['Datastreams', 'Observations', 'Control streams', 'Commands', 'Command status']) expect(await part(n), n).toBe('p2');
+      for (const n of ['Thing', 'MultiDatastreams', 'Observations', 'Sensor', 'Datastreams', 'Locations', 'Features of interest', 'Observed properties', 'Projects']) expect(await part(n), n).toBe('p1');
+      for (const n of ['Tasking capabilities', 'Tasks', 'Actuator']) expect(await part(n), n).toBe('p2');
       // Every label inside the drawing, none overlapping another.
       const overlaps = await tree.evaluate((svg) => {
         const vb = svg.getBoundingClientRect();
@@ -440,9 +434,9 @@ for (const backend of BACKENDS) {
       });
       expect(overlaps).toEqual([]);
       // Related to this demonstrator.
-      await expect(page.getByTestId('standards-here')).toContainText('Systems');
-      await expect(page.getByTestId('standards-here')).toContainText('Datastream');
-      await expect(page.getByTestId('standards-here')).toContainText('Commands');
+      await expect(page.getByTestId('standards-here')).toContainText('Things');
+      await expect(page.getByTestId('standards-here')).toContainText('MultiDatastream');
+      await expect(page.getByTestId('standards-here')).toContainText('Tasks');
       // The two choices.
       await expect(page.getByTestId('choose-custom')).toHaveText('Custom Components');
       await expect(page.getByTestId('choose-open-source')).toHaveText('Open Source');
@@ -475,14 +469,14 @@ for (const backend of BACKENDS) {
       await expect(page.getByTestId('flowchart')).toHaveAttribute('data-mode', 'opening');
       await expect(page.getByTestId('card-server')).toHaveCount(0);
       expect(await status()).toBe(before);
-      // D-365: Open Source: a short account of OpenSensorHub, no digits, then Adopt; still nothing has started.
+      // D-365: Open Source: a short account of FROST-Server, no digits, then Adopt; still nothing has started.
       await openStandards(page);
       await page.getByTestId('choose-open-source').click();
       await expect(page.getByTestId('opening-panel')).toHaveAttribute('data-view', 'opensource');
       await expect(page.getByTestId('detail-title')).toHaveText('Open Source');
-      for (const w of ['Connected Systems', 'Mike Botts', 'Alex Robin', 'NASA', 'Mozilla Public License']) await expect(page.getByTestId('open-source')).toContainText(w);
+      for (const w of ['SensorThings', 'Fraunhofer IOSB', 'reference implementation', 'GNU Lesser General Public License', 'Projects']) await expect(page.getByTestId('open-source')).toContainText(w);
       expect(await page.getByTestId('open-source').innerText()).not.toMatch(/\d/);
-      await expect(page.getByTestId('osh-logo')).toHaveAttribute('alt', 'OpenSensorHub logo');
+      await expect(page.getByTestId('open-source').locator('img')).toHaveCount(0); // no logo: nothing fetched from a third party
       await expect(page.getByTestId('choose-adopt')).toHaveText('Adopt');
       await expect(page.getByTestId('flowchart')).toHaveAttribute('data-mode', 'opening');
       expect(await status()).toBe(before);
@@ -570,7 +564,7 @@ for (const backend of BACKENDS) {
       // D-360: about six seconds of merge; the outlines move and shrink with their cards, they are not redrawn (VS-25).
       await expect(flow).toHaveAttribute('data-mode', 'merging');
       expect(await outline()).toBe(before);
-      await expect(page.getByTestId('opening-lead')).toHaveText("OpenSensorHub covers the data server's subsystems. The rest is written by us, or adopted as libraries.");
+      await expect(page.getByTestId('opening-lead')).toHaveText("FROST-Server covers the data server's subsystems. The rest is written by us, or adopted as libraries.");
       // The Data server card is there to merge into, and the back end starts now, while the cards merge (D-360).
       await expect(page.getByTestId('card-server')).toHaveCount(1);
       await expect.poll(() => workers(page), { timeout: 5_000 }).toBeGreaterThan(0);

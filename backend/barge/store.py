@@ -1,16 +1,22 @@
-"""The data server's store of resources: systems, datastreams, control streams, commands, status reports.
+"""The data server's store of entities: Things, Projects, (Multi)Datastreams, TaskingCapabilities, Tasks.
 
-Like OpenSensorHub's database it outlives a server restart (decision D-11). Identifiers are
-**opaque** (four base-32 characters, like OpenSensorHub's ``040g``): nobody may rely on them;
-clients find everything by uniqueId and outputName (docs/v4-interfaces.md §6, §9.1).
+Like FROST-Server's database it outlives a server restart (decision D-11). Identifiers are integers,
+one sequence per entity type as FROST's are (the Datastreams and MultiDatastreams share one here):
+nobody may rely on them; clients find everything by ``properties/uid`` and ``properties/outputName``
+(docs/v4-interfaces.md §6, §9.1).
+
+Internally a Thing is still called a *system*, a Datastream or MultiDatastream a *datastream* (its
+``kind`` says which: ``ds`` has one JSON result per observation, ``md`` an array in its fields' order),
+a TaskingCapability a *control stream* and a Task a *command*: the importer and the server's
+configuration were written in those words, and the SensorThings names are the API's (``api.py``).
 
 Every datastream's observations are kept here, as columns. The CSV importer writes its datasets
 **in bulk** (``append_cols``, FR-20a). Columns: numbers as float arrays (NaN for a
 missing value), everything else as object arrays. Each observation also has an insertion
-sequence: ``resultTime=latest`` is the last one inserted.
+sequence, which is its ``@iot.id``: the latest is the one with the highest id.
 
-Each resource carries its ``owner`` (the account that created it), for the permission checks of
-§9.3, which are the server's own (4.7: no gateway).
+Each entity carries its ``owner`` (the account that created it); a Thing carries its Projects, which
+decide who reads it and who creates under it (``accounts.py``, §9.3).
 """
 from __future__ import annotations
 
@@ -19,26 +25,20 @@ import asyncio
 import numpy as np
 
 NUMERIC = {"Quantity", "Count", "Boolean"}
-B32 = "0123456789abcdefghijklmnopqrstuv"
 URN = "urn:x-barge:"
 
 
-def _b32(n: int) -> str:
-    return "".join(B32[(n >> (5 * i)) & 31] for i in (3, 2, 1, 0))
-
-
 class Ids:
-    """Opaque, deterministic identifiers: a scrambled counter per kind."""
-
-    OFFSET = {"system": 4, "datastream": 9001, "controlstream": 17011, "command": 23023, "status": 29021}
+    """Integer identifiers, a counter per entity type (FROST's are database sequences). They keep counting across
+    Reset instance, so that an id a client still holds is not found rather than found as something else."""
 
     def __init__(self):
         self.n: dict[str, int] = {}
 
-    def next(self, kind: str) -> str:
+    def next(self, kind: str) -> int:
         k = self.n.get(kind, 0) + 1
         self.n[kind] = k
-        return _b32((k * 7919 + self.OFFSET.get(kind, 0)) % (32 ** 4))
+        return k
 
 
 class Series:
@@ -129,101 +129,125 @@ class Series:
         return out
 
 
-def _same_schema(a: dict, b: dict) -> bool:
-    return [(f["name"], f["type"]) for f in a["fields"]] == [(f["name"], f["type"]) for f in b["fields"]]
-
-
 class Store:
     """Created resources. Everything is kept across restarts; only Reset instance deletes the whole store
     (FR-50a), and then a new one keeps counting identifiers, so that none is reused for something else."""
 
     def __init__(self, ids: Ids | None = None):
         self.ids = ids or Ids()
-        self.systems: dict[str, dict] = {}
-        self.datastreams: dict[str, dict] = {}
-        self.controlstreams: dict[str, dict] = {}
-        self.commands: dict[str, dict] = {}
-        self.status_reports: dict[str, list] = {}  # control stream id -> reports
+        self.projects: dict[int, dict] = {}
+        self.systems: dict[int, dict] = {}  # Things
+        self.features: dict[int, dict] = {}  # FeaturesOfInterest
+        self.datastreams: dict[int, dict] = {}  # Datastreams (kind "ds") and MultiDatastreams (kind "md")
+        self.controlstreams: dict[int, dict] = {}  # TaskingCapabilities
+        self.commands: dict[int, dict] = {}  # Tasks
         self._seq = 0
+
+    # --- projects (the Projects plugin, §9.3) ------------------------------------------------
+    def add_project(self, name: str, public: bool, description: str = "") -> dict:
+        old = self.project_by_name(name)
+        if old is not None:
+            return old
+        pid = self.ids.next("project")
+        p = {"id": pid, "name": name, "public": bool(public), "description": description}
+        self.projects[pid] = p
+        return p
+
+    def project_by_name(self, name: str) -> dict | None:
+        return next((p for p in self.projects.values() if p["name"] == name), None)
+
+    def add_feature(self, uid: str, name: str, description: str = "", projects=()) -> dict:
+        old = next((f for f in self.features.values() if f["uid"] == uid), None)
+        if old is not None:
+            return old
+        fid = self.ids.next("feature")
+        f = {"id": fid, "uid": uid, "name": name, "description": description, "projects": list(projects)}
+        self.features[fid] = f
+        return f
 
     # --- systems ------------------------------------------------------------------
     def system_by_uid(self, uid: str) -> dict | None:
+        """The first Thing with this ``properties/uid`` (SensorThings does not keep it unique: a client looks up
+        before it creates)."""
         return next((s for s in self.systems.values() if s["uid"] == uid), None)
 
     def add_system(self, uid, label, description="", feature="http://www.w3.org/ns/sosa/System", asset="Equipment",
-                   parent=None, owner=None) -> tuple[dict, bool]:
-        """The system with this uniqueId: (system, created). Creating what exists is not an error (§9.1)."""
+                   parent=None, owner=None, projects=(), properties=None) -> tuple[dict, bool]:
+        """Inside the server (its configuration and the importer): the Thing with this uid, made if it is not there.
+        ``parent`` is the parent's uid (flat Things, the parent in properties). Through the API, POST always makes
+        a new Thing, as FROST does (``create_system``)."""
         old = self.system_by_uid(uid)
         if old is not None:
             return old, False
+        return self.create_system(uid, label, description, feature, asset, parent, owner, projects, properties), True
+
+    def create_system(self, uid, label, description="", feature="http://www.w3.org/ns/sosa/System", asset="Equipment",
+                      parent=None, owner=None, projects=(), properties=None) -> dict:
         sid = self.ids.next("system")
         s = {"id": sid, "uid": uid, "label": label, "description": description, "feature": feature, "asset": asset,
-             "parent": parent, "owner": owner}
+             "parent": parent, "owner": owner, "projects": list(projects), "properties": dict(properties or {})}
         self.systems[sid] = s
-        return s, True
+        return s
 
-    def chain(self, sid: str | None) -> list[dict]:
-        """A system and its ancestors, nearest first."""
+    def chain(self, sid: int | None) -> list[dict]:
+        """A Thing and its ancestors by ``properties/parent``, nearest first."""
         out, seen = [], set()
-        cur = self.systems.get(sid) if sid else None
+        cur = self.systems.get(sid) if sid is not None else None
         while cur is not None and cur["id"] not in seen:
             seen.add(cur["id"])
             out.append(cur)
-            cur = self.systems.get(cur["parent"]) if cur["parent"] else None
+            cur = self.system_by_uid(cur["parent"]) if cur["parent"] else None
         return out
 
     # --- datastreams and control streams --------------------------------------------
-    def add_datastream(self, system_id, output, name, schema, owner=None) -> tuple[dict, bool]:
-        """The same outputName with the same fields is the datastream already there (201 with its Location); a
-        different schema makes a new datastream with a new id, and the old one is no longer listed (FR-51).
-        Going back to a schema served before brings that datastream, and its identifier, back."""
-        same = [d for d in self.datastreams.values() if d["system"] == system_id and d["outputName"] == output]
-        live = next((d for d in same if not d["replaced"]), None)
-        if live is not None and _same_schema(live["schema"], schema):
+    def add_datastream(self, system_id, output, name, schema, owner=None, kind=None) -> tuple[dict, bool]:
+        """Inside the server: the datastream with this outputName under this Thing, made if it is not there.
+        ``schema`` is a SWE Common DataRecord whose first field is the ``time`` (the phenomenonTime); ``kind`` is
+        ``md`` (a MultiDatastream, one result value per other field) or ``ds`` (a Datastream with one JSON result:
+        the logs, §6), by default as ``log_output`` says."""
+        live = next((d for d in self.datastreams.values() if d["system"] == system_id and d["outputName"] == output),
+                    None)
+        if live is not None:
             return live, False
-        back = next((d for d in same if d["replaced"] and _same_schema(d["schema"], schema)), None)
-        for d in same:
-            d["replaced"] = True
-        if back is not None:
-            back["replaced"] = False
-            return back, False
+        return self.create_datastream(system_id, output, name, schema, owner, kind), True
+
+    def create_datastream(self, system_id, output, name, schema, owner=None, kind=None, description="") -> dict:
         did = self.ids.next("datastream")
-        d = {"id": did, "system": system_id, "outputName": output, "name": name, "schema": schema, "owner": owner,
-             "series": Series(schema["fields"]),
-             "replaced": False}
+        d = {"id": did, "kind": kind or ("ds" if log_output(output) else "md"), "system": system_id,
+             "outputName": output, "name": name, "description": description, "schema": schema, "owner": owner,
+             "series": Series(schema["fields"]), "replaced": False}
         self.datastreams[did] = d
-        return d, True
+        return d
 
     def add_controlstream(self, system_id, input_name, name, schema, owner=None) -> tuple[dict, bool]:
         for c in self.controlstreams.values():
-            if c["system"] == system_id and c["inputName"] == input_name and not c["replaced"]:
-                if c["schema"]["fields"] == schema["fields"]:
-                    return c, False
-                c["replaced"] = True
+            if c["system"] == system_id and c["inputName"] == input_name:
+                return c, False
+        return self.create_controlstream(system_id, input_name, name, schema, owner), True
+
+    def create_controlstream(self, system_id, input_name, name, schema, owner=None, description="") -> dict:
         cid = self.ids.next("controlstream")
-        c = {"id": cid, "system": system_id, "inputName": input_name, "name": name, "schema": schema, "owner": owner,
-             "replaced": False}
+        c = {"id": cid, "system": system_id, "inputName": input_name, "name": name, "description": description,
+             "schema": schema, "owner": owner, "replaced": False}
         self.controlstreams[cid] = c
-        return c, True
+        return c
 
     def datastream(self, system_uid: str, output: str) -> dict | None:
-        s = self.system_by_uid(system_uid)
-        if s is None:
-            return None
-        return next((d for d in self.datastreams.values()
-                     if d["system"] == s["id"] and d["outputName"] == output and not d["replaced"]), None)
+        """The first datastream with this outputName under any Thing with this uid."""
+        ids = {s["id"] for s in self.systems.values() if s["uid"] == system_uid}
+        return next((d for d in self.datastreams.values() if d["system"] in ids and d["outputName"] == output), None)
 
     def controlstream(self, system_uid: str, input_name: str) -> dict | None:
-        s = self.system_by_uid(system_uid)
-        if s is None:
-            return None
-        return next((c for c in self.controlstreams.values()
-                     if c["system"] == s["id"] and c["inputName"] == input_name and not c["replaced"]), None)
+        ids = {s["id"] for s in self.systems.values() if s["uid"] == system_uid}
+        return next((c for c in self.controlstreams.values() if c["system"] in ids and c["inputName"] == input_name),
+                    None)
 
     # --- observations ------------------------------------------------------------------
-    def append_row(self, d: dict, t: float, values: dict) -> None:
+    def append_row(self, d: dict, t: float, values: dict) -> int:
+        """One observation; returns its id."""
         self._seq += 1
         d["series"].append_row(t, values, self._seq)
+        return self._seq
 
     def append_cols(self, d: dict, t, cols: dict) -> None:
         """Rows in bulk, inside the server (FR-20a): the CSV importer's write."""
@@ -233,14 +257,21 @@ class Store:
         d["series"].append_cols(t, cols, seq)
 
 
+def log_output(output: str) -> bool:
+    """A log is a Datastream with one JSON result per observation (the plan's decision, 2026-12-01): the importer's
+    catalogue, each model's runs logs, each receiver's status, and a workspace's data of interest. Everything else is
+    a MultiDatastream, its result an array in its fields' order."""
+    return output in ("catalogue", "status", "data-of-interest") or output.startswith("runs__")
+
+
 class Subscription:
-    """One push subscription to a control stream (§9.2): commands queue here until written to the stream.
+    """One subscription to an MQTT topic (§9.2): messages queue here until written to the stream.
 
     The queue belongs to the event loop the subscription was opened in; a command sent from another
     loop (the CPython tests run the models in a loop of their own) is handed over thread-safely."""
 
-    def __init__(self, cs_id: str, account, model: str | None):
-        self.cs_id = cs_id
+    def __init__(self, topic: str, account, model: str | None):
+        self.topic = topic
         self.account = account
         self.model = model
         self.loop = asyncio.get_event_loop()
@@ -267,7 +298,7 @@ class Subscription:
 
 
 class Hub:
-    """Command delivery: pushed to every subscriber at once; dropped without one (§9.1)."""
+    """The MQTT broker's part (§9.2): a message on a topic goes to every subscriber at once; without one, nobody."""
 
     def __init__(self):
         self.subs: list[Subscription] = []
@@ -281,8 +312,8 @@ class Hub:
         if sub in self.subs:
             self.subs.remove(sub)
 
-    def subscribers(self, cs_id: str) -> list[Subscription]:
-        return [s for s in self.subs if s.cs_id == cs_id and not s.closed]
+    def subscribers(self, topic: str) -> list[Subscription]:
+        return [s for s in self.subs if s.topic == topic and not s.closed]
 
     def close_all(self) -> None:
         """The server stopped: every subscription ends (§9.2); receivers resubscribe once it answers again."""

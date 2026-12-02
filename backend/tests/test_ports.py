@@ -14,14 +14,3 @@ def test_randomness_only_from_named_streams():
     pat = re.compile(r"\bimport random\b|np\.random\.(rand|randn|random|normal|uniform|seed)\(")
     assert [p.name for p in SRC.glob("*.py") if pat.search(p.read_text())] == []
 
-
-def test_openapi_master_matches_fastapi():
-    """AT-12: the committed master is the source of truth (FR-65)."""
-    import json
-
-    from barge.api import create_app
-    from barge.runtime import Runtime
-
-    app = create_app(Runtime())
-    master = json.loads((SRC.parent.parent / "contracts" / "openapi.json").read_text())
-    assert app.openapi() == master, "run scripts/export_openapi.py and review the diff"

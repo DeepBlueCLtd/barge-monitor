@@ -3,8 +3,8 @@
 // one contract suite can run against it as it runs against the Python back
 // end under uvicorn (PR-04, AT-24). It bundles web/src/standin with esbuild
 // (in memory), reads the data folder from a local directory, and
-// serves the stand-in's HTTP interface at the root of the given port; the
-// server's internal endpoint (§9.2, D-223) is /api-internal beside it.
+// serves the stand-in's SensorThings interface at the root of the given port, with
+// MQTT emulated over HTTP at /mqtt?topic=… (§9.2).
 //
 // Usage: node web/scripts/standin-server.mjs [--port N] [--folder DIR] [--hold S] [--mission-a]
 //   --mission-a: import Mission A silently at startup, as the page does with ?mission-a (D-366).
@@ -17,7 +17,7 @@
 // (docs/v4-interfaces.md §13.3) are read from stdin, one JSON object a line:
 // {"action": "restart-server"}; each is answered on stdout with `STATE <json>`.
 // While the server is starting or down a request gets no answer: the socket is
-// closed, a network failure (§9.1). A push subscription (§9.2) is a chunked
+// closed, a network failure (§9.1). An MQTT subscription (§9.2) is a chunked
 // response that stays open.
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -58,7 +58,6 @@ const mod = await import('data:text/javascript;base64,' + Buffer.from(bundle.out
 const tBundle = performance.now();
 
 const rt = await mod.createStandin(folder, undefined, hold === null ? undefined : Number(hold), undefined, process.argv.includes('--mission-a'));
-const tReady = performance.now();
 
 setInterval(() => {
   try {
@@ -68,6 +67,13 @@ setInterval(() => {
     console.error(e);
   }
 }, 100);
+
+// With Mission A, ready means processed too (as the tests' CPython rig waits): each core model live with a run complete.
+// The models step on the server's thread between its requests, so this no longer happens before the first answer.
+if (process.argv.includes('--mission-a')) {
+  for (let i = 0; i < 600 && !rt.models.runners.every((r) => r.phase === 'live' && r.completed.length); i++) await new Promise((r) => setTimeout(r, 100));
+}
+const tReady = performance.now();
 
 async function answer(req, res, body) {
   const u = new URL(req.url, `http://${req.headers.host ?? `127.0.0.1:${port}`}`);
@@ -83,7 +89,7 @@ async function answer(req, res, body) {
     req.socket.destroy(); // no answer at all: the server is starting or down
     return;
   }
-  if (r.stream) { // a push subscription: chunked, open until the server stops or the client goes
+  if (r.stream) { // an MQTT subscription: chunked, open until the server stops or the client goes
     const stream = r.stream;
     res.writeHead(r.status, r.headers.flat());
     res.flushHeaders();

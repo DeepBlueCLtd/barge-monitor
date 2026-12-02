@@ -1,11 +1,10 @@
 """Is a unit code UCUM? (D-195)
 
-OpenSensorHub checks every ``uom.code`` in a datastream's or control stream's schema against
-UCUM, strictly, and refuses the resource otherwise (400 "Invalid UCUM code 'ppm'"). The stand-ins
-refuse the same codes, so that a client's slip shows in the browser and not only against
-OpenSensorHub. This is UCUM's grammar (products, quotients, exponents, factors, parentheses,
+Every unit code the demonstrator declares (in the masters, and so on each datastream and tasking
+capability) is checked against UCUM, strictly, by the tests (``test_masters.py``); FROST-Server does
+not check units itself. This is UCUM's grammar (products, quotients, exponents, factors, parentheses,
 annotations) over the atoms a weather or process model plausibly uses; an atom outside that table
-is refused, as an unknown atom is by OpenSensorHub. The twin is ``web/src/standin/ucum.ts``.
+is refused. The twin is ``web/src/standin/ucum.ts``.
 """
 from __future__ import annotations
 

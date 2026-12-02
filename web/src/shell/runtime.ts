@@ -209,7 +209,7 @@ class Runtime {
       return reg;
     };
     const update = (reg: ServiceWorkerRegistration) => reg.update().then(() => nudge(reg), (e) => console.warn('seam relay: update check failed', e));
-    // Only this build's relay forwards everything this build sends (api-internal/ among it): an older one in control is
+    // Only this build's relay forwards everything this build sends (api/mqtt among it): an older one in control is
     // waited out until the newer one, which the update installs, takes over (D-354).
     const current = (sw: ServiceWorker) => new Promise<boolean>((answer) => {
       const t = setTimeout(() => { sws.removeEventListener('message', on); answer(false); }, 700);

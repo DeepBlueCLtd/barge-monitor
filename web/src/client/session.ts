@@ -15,10 +15,11 @@ import { Store } from '../shell/store';
 import { system } from '../shell/system';
 import { ReplayClock } from './clock';
 import {
-  controlFields, Discovery, DatastreamInfo, essentialLabel, fetchSchemas, findControlStreamByInput, findDatastream, handshake, systemByUid,
+  controlFields, Discovery, DatastreamInfo, essentialLabel, fetchSchemas, findControlStreamByInput, findDatastream, handshake, observationBody,
+  readObservations, systemByUid,
 } from './discovery';
 import { buildView, datasetDatastreams, DatasetView, essentialFor, outputOf, Property, RES_SECONDS, Resolution, RESOLUTIONS, Source, sourceAt } from './fields';
-import { Closed, ClientHttp, commandOutcomes, HttpError, NetworkFailure, StatusReport, Unauthorized } from './http';
+import { Closed, ClientHttp, commandOutcomes, HttpError, locatedId, NetworkFailure, StatusReport, Unauthorized, V } from './http';
 import { iso, parseIso, PeriodId, periodFor, periodOf, readableUntil, resFor, statsRes, windowOf } from './plan';
 
 export type Phase = 'login' | 'handshake' | 'ready' | 'unreachable' | 'rejected' | 'locked';
@@ -186,7 +187,6 @@ interface Place {
 }
 
 const DEFAULT_SELECTION: Selection = { fields: [], period: '1h', range: null };
-const SWE = 'application/swe+json';
 /** The workspace's datastream of data of interest (interfaces §11). */
 const DOI_OUTPUT = 'data-of-interest';
 const STATUS_WATCH_S = 12;
@@ -537,7 +537,9 @@ export class DisplayClientSession {
   private async readCatalogue(http: ClientHttp) {
     const ds = this.catalogueDs();
     if (!ds) return;
-    const rows: any[] = await http.get(`datastreams/${ds.id}/observations`, { f: SWE, limit: '100000' });
+    const got = await readObservations(http, this.discovery.value, ds, undefined, undefined, 'made');
+    if (got.status !== 200) throw new HttpError(`observations of ${ds.outputName}`, got.status);
+    const rows: any[] = got.body;
     if (!this.live(http)) return;
     // Append-only: the latest observation per file version is its status (interfaces §7).
     const byKey = new Map<string, CatalogueEntry>();
@@ -683,7 +685,7 @@ export class DisplayClientSession {
     if (!d || !v) return;
     const out: RunLog[] = [];
     await Promise.all(v.runLogs.map(async (ds) => {
-      const r = await http.request<any[]>('GET', `datastreams/${ds.id}/observations`, { f: SWE, limit: '100000' });
+      const r = await readObservations(http, d, ds, undefined, undefined, 'made');
       if (r.status === 403 || r.status === 404) throw new HttpError(`runs of ${ds.outputName}`, r.status);
       if (r.status !== 200) return;
       const runs = new Map<string, Row>();
@@ -849,7 +851,7 @@ export class DisplayClientSession {
       const fresh = full || !c || c.from > w[0] || c.to > until;
       const from = fresh ? w[0] : Math.min(until, c!.to + 1);
       tasks.push((async () => {
-        const r = await http.request<any[]>('GET', `datastreams/${id}/observations`, { f: SWE, phenomenonTime: `${iso(from)}/${iso(until)}`, limit: '200000' });
+        const r = await readObservations(http, this.discovery.value, u.src.ds, iso(from), iso(until));
         this.lastRead.set({ chain: r.chain, outputName: u.src.ds.outputName });
         if (r.status !== 200) throw new HttpError(`observations of ${u.src.ds.outputName}`, r.status);
         if (!this.live(http) || !this.current(s.dataset)) return;
@@ -904,7 +906,7 @@ export class DisplayClientSession {
       if (!ds) return [];
       const from = same ? Math.min(until, lastT(have) + 1) : start;
       if (until < start) return [];
-      const r = await http.request<any[]>('GET', `datastreams/${ds.id}/observations`, { f: SWE, phenomenonTime: `${iso(from)}/${iso(until)}`, limit: '200000' });
+      const r = await readObservations(http, d, ds, iso(from), iso(until));
       if (r.status !== 200) throw new HttpError(`observations of ${ds.outputName}`, r.status);
       const got = (r.body ?? []).map(toRow).filter((x) => String(x.run_id) === runId);
       const keep = same ? have : [];
@@ -989,14 +991,20 @@ export class DisplayClientSession {
   private async readStatus(http: ClientHttp) {
     const now = Date.now();
     this.statusWatch = this.statusWatch.filter((w) => w.until > now);
+    const d = this.discovery.value;
     for (const cs of new Set(this.statusWatch.map((w) => w.cs))) {
-      const items: StatusReport[] = await http.all(`controlstreams/${cs}/status`);
+      const st = d?.controlstreams.find((x) => x.id === cs)?.status;
+      if (!st) continue;
+      const since = Math.min(...this.statusWatch.filter((w) => w.cs === cs).map((w) => w.since));
+      const got = await readObservations(http, d, st, new Date(since).toISOString(), undefined, 'made');
+      if (got.status !== 200) continue;
+      const items = got.body.map((o) => ({ ...o, task: Number(o.task) })) as unknown as StatusReport[];
       for (const it of commandOutcomes(items).values()) {
-        const at = Date.parse(it.reportTime ?? '') || 0;
-        if (this.statusSeen.has(it.id) || !this.statusWatch.some((w) => w.cs === cs && at >= w.since)) continue;
-        this.statusSeen.add(it.id);
-        if (it.statusCode === 'REJECTED' || it.statusCode === 'FAILED') {
-          this.notify(`${it.statusCode === 'REJECTED' ? 'Rejected' : 'Failed'}: ${it.message ?? 'no reason given'}`, true);
+        const key = `${cs}|${it.task}|${it.code}`;
+        if (this.statusSeen.has(key)) continue;
+        this.statusSeen.add(key);
+        if (it.code === 'REJECTED' || it.code === 'FAILED') {
+          this.notify(`${it.code === 'REJECTED' ? 'Rejected' : 'Failed'}: ${it.message || 'no reason given'}`, true);
           this.importing.set(null);
           this.awaitingCommand = false;
         }
@@ -1108,7 +1116,11 @@ export class DisplayClientSession {
     const w = this.window();
     const s = this.clock.state.value;
     if (!d || !w || !s) return;
-    const cs = findControlStreamByInput(d, 'clustering');
+    // A Task carries no sender, so where the same capability is offered on a model's Thing and on a Thing beneath it,
+    // the one beneath is used: the server shows it only to accounts it serves, and it serves every source they can see
+    // (FR-112a). Other accounts see only the model's own, which refuses a source they may not use.
+    const caps = d.controlstreams.filter((x) => x.inputName === 'clustering');
+    const cs = caps.find((x) => caps.some((y) => y !== x && d.systems.get(x.systemId)?.parent === y.systemUid)) ?? caps[0] ?? findControlStreamByInput(d, 'clustering');
     if (!cs) {
       this.notify('Clustering is not offered by this server.', true);
       return;
@@ -1177,11 +1189,23 @@ export class DisplayClientSession {
         { type: 'Text', name: 'record', label: 'Data of interest (JSON)', definition: def('data_of_interest') },
       ],
     };
-    const r = await http.request('POST', `systems/${sys.id}/datastreams`, {},
-      { name: 'Data of interest', outputName: DOI_OUTPUT, schema: { obsFormat: 'application/swe+json', recordSchema: schema } });
-    const id = r.location?.split('/').filter(Boolean).pop();
-    if (r.status >= 300 || !id) return null;
-    const info: DatastreamInfo = { id, outputName: DOI_OUTPUT, systemId: sys.id, systemUid: sys.uid, fromModel: false };
+    // SensorThings' POST always creates: a client looks first (discovery found none), and puts the Sensor in the
+    // workspace's Projects (the Projects plugin's rule for a new Sensor).
+    const projects = ((await http.get<any>(`${V}Things(${sys.id})/Projects`))?.value ?? []).map((p: any) => ({ '@iot.id': p['@iot.id'] }));
+    const fields = schema.fields.filter((f) => f.name !== 'time');
+    const r = await http.request('POST', `${V}Things(${sys.id})/Datastreams`, {}, {
+      name: 'Data of interest', description: `Data of interest saved by ${user} (FR-94)`,
+      observationType: 'http://www.opengis.net/def/observationType/OGC-OM/2.0/OM_Observation',
+      unitOfMeasurement: { name: null, symbol: null, definition: null },
+      ObservedProperty: { name: DOI_OUTPUT, definition: def('data_of_interest'), description: 'Data of interest' },
+      Sensor: { name: 'Display client', description: 'Saved by the display client', encodingType: 'text/plain', metadata: 'display client', Projects: projects },
+      properties: { outputName: DOI_OUTPUT, resultSchema: { ...schema, fields } },
+    });
+    const n = locatedId(r.location);
+    if (r.status >= 300 || n === null) return null;
+    const info: DatastreamInfo = { id: `Datastreams(${n})`, kind: 'Datastreams', outputName: DOI_OUTPUT, systemId: sys.id, systemUid: sys.uid,
+      fromModel: false, fields };
+    d.schemas.set(info.id, fields);
     d.datastreams.push(info);
     return info;
   }
@@ -1192,7 +1216,9 @@ export class DisplayClientSession {
       this.dois.set([]);
       return;
     }
-    const rows: any[] = await http.get(`datastreams/${ws.id}/observations`, { f: SWE, limit: '100000' });
+    const got = await readObservations(http, this.discovery.value, ws, undefined, undefined, 'made');
+    if (got.status !== 200) throw new HttpError(`observations of ${ws.outputName}`, got.status);
+    const rows: any[] = got.body;
     if (!this.live(http)) return;
     const items = new Map<string, DoiRecord>();
     for (const o of rows ?? []) {
@@ -1232,8 +1258,9 @@ export class DisplayClientSession {
     const ds = this.datasetOf(r);
     if (!ds) return `Not imported: Open imports ${r.dataset.file} first.`;
     const gone = (r.sources ?? []).filter((s) => {
+      // Absent (the server no longer lists it to this account, §9.3), or refused when read.
       const x = findDatastream(d, s.system, `${s.output}__${ds}`);
-      return x && d.refused.has(x.id);
+      return !x || d.refused.has(x.id);
     });
     if (gone.length) return 'No longer permitted: a source it names is not available to you.';
     return null;
@@ -1284,8 +1311,8 @@ export class DisplayClientSession {
     const ws = await this.act((http) => this.workspaceStream(http));
     if (!ws) return 'The server offers no workspace to keep it in.';
     const id = `d-${Date.now().toString(36)}${Math.floor(Math.random() * 1e4).toString(36)}`;
-    const r = await this.act((http) => http.request('POST', `datastreams/${ws.id}/observations`, {},
-      { time: iso(Date.now() / 1000), doi_id: id, action: 'save', record: JSON.stringify(record) }, SWE));
+    const r = await this.act((http) => http.request('POST', `${V}${ws.id}/Observations`, {},
+      observationBody(this.discovery.value!, ws, { time: iso(Date.now() / 1000), doi_id: id, action: 'save', record: JSON.stringify(record) })));
     if (!r || r.status >= 300) return `The server did not keep it (HTTP ${r?.status ?? 'no answer'}).`;
     await this.act((http) => this.readDois(http));
     this.notify(`Saved "${record.label}".`);
@@ -1333,8 +1360,8 @@ export class DisplayClientSession {
           start: sd.start, end: sd.end, resolution: sd.resolution, aggregation: 'as-stored', sources: sd.sources,
           created: { at, by: this.user.value ?? '' },
         };
-        const r = await this.act((http) => http.request('POST', `datastreams/${ws.id}/observations`, {},
-          { time: iso(Date.now() / 1000), doi_id: `seed-${i + 1}`, action: 'save', record: JSON.stringify(record) }, SWE));
+        const r = await this.act((http) => http.request('POST', `${V}${ws.id}/Observations`, {},
+          observationBody(this.discovery.value!, ws, { time: iso(Date.now() / 1000), doi_id: `seed-${i + 1}`, action: 'save', record: JSON.stringify(record) })));
         if (!r || r.status >= 300) break;
       }
       await this.act((http) => this.readDois(http));
@@ -1346,8 +1373,8 @@ export class DisplayClientSession {
   async removeDoi(item: DoiItem) {
     const ws = this.workspace();
     if (!ws) return;
-    await this.act((http) => http.request('POST', `datastreams/${ws.id}/observations`, {},
-      { time: iso(Date.now() / 1000), doi_id: item.id, action: 'remove', record: '' }, SWE));
+    await this.act((http) => http.request('POST', `${V}${ws.id}/Observations`, {},
+      observationBody(this.discovery.value!, ws, { time: iso(Date.now() / 1000), doi_id: item.id, action: 'remove', record: '' })));
     if (this.opened.value?.records.some((r) => r.item.id === item.id)) this.opened.set(null);
     await this.act((http) => this.readDois(http));
   }
@@ -1366,7 +1393,7 @@ export class DisplayClientSession {
       await fetchSchemas(http, d, [info]);
       if (d.refused.has(info.id)) return 'No longer permitted: a source it names is not available to you.';
       const schema = d.schemas.get(info.id) ?? [];
-      const got = await http.request<any[]>('GET', `datastreams/${info.id}/observations`, { f: SWE, phenomenonTime: `${r.start}/${r.end}`, limit: '200000' });
+      const got = await readObservations(http, d, info, r.start, r.end);
       if (got.status !== 200) return `${src.output} · ${ds} could not be read (HTTP ${got.status}).`;
       let rows = (got.body ?? []).map(toRow);
       if (schema.some((f) => f.name === 'run_id')) {

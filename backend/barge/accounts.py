@@ -7,6 +7,26 @@ credentials (FR-102). The same table is in ``web/src/standin/accounts.ts``.
 Roles are fixed at installation (FR-114). The owner assigns them through the admin stub (§13.5);
 the server reads the assignment on every request, so a change takes effect on the next request
 (FR-116, D-151).
+
+**Projects** (FROST-Server's Projects plugin, §9.3). Every Thing belongs to one or more Projects; an
+account reads a Thing when one of its Projects is public, or when it holds a role in one of them, and
+creates under a Thing only when it holds ``create`` in one of them. A role here maps onto *project
+roles*, worked out on every request from the account's current role, as the configured FROST holds
+them in its ``UserProjectRoles`` (``deploy/frost/configure.py`` writes the same table):
+
+* ``public`` (public): the platform, Models, the feature of interest; nobody creates there;
+* ``sensors`` (public): the bow and stern sensors; ``svc-importer`` creates;
+* ``emissions-sensors`` (private): the CO₂ analysers; ``svc-importer`` creates; CO₂ readers read;
+* ``importer`` (public): the CSV importer; ``svc-importer`` creates; every user sends it tasks;
+* ``model-{m}`` (public): model ``m``; ``svc-{m}`` creates; every user sends it tasks;
+* ``model-{m}-restricted`` (private): its outputs derived from CO₂ and its CO₂ commands; ``svc-{m}``
+  creates; CO₂ readers read and send it tasks;
+* ``workspace-{u}`` (private): user ``u``'s data of interest; ``u`` creates and reads.
+
+A service account with CO₂ also holds FROST's global ``read`` role, which reads every Thing. Every account
+holds ``user`` (FROST is set to need it to read or create at all, so that the global ``read`` and ``create``
+roles stay unused) and ``obspropcreate`` (ObservedProperties belong to no Project). A new Sensor or Actuator names
+its Thing's Projects (FROST's rule for them).
 """
 from __future__ import annotations
 
@@ -109,14 +129,54 @@ class Accounts:
         return [{"user": a.user, "role": a.role, "kind": a.kind, "label": ROLES[a.role]} for a in self.by_user.values()]
 
 
-def role_of(user: str) -> str | None:
-    """The delivered user-to-role assignment, as a receiving model looks a ``sender`` up (FR-112a, D-152)."""
-    a = _accounts().get(user)
-    return a.role if a else None
-
-
 def may_read_co2(role: str | None) -> bool:
     return role in CO2_ROLES
+
+
+MODELS = tuple(u[4:] for u in MODEL_SERVICES)  # data-cleanse, summaries, analysis, new-model-1, new-model-2
+
+
+def projects() -> list[tuple[str, bool, str]]:
+    """The server's Projects, as its configuration makes them: (name, public, description)."""
+    out = [("public", True, "The platform, Models and the feature of interest"),
+           ("sensors", True, "The bow and stern sensors"),
+           ("emissions-sensors", False, "The CO₂ analysers (restricted, FR-93)"),
+           ("importer", True, "The CSV importer")]
+    for m in MODELS:
+        out.append((f"model-{m}", True, f"The model {m}"))
+        out.append((f"model-{m}-restricted", False, f"The model {m}: outputs derived from CO₂ (restricted, FR-112)"))
+    out += [(f"workspace-{u}", False, f"Data of interest saved by {u} (FR-94)") for u in USERS]
+    return out
+
+
+def project_roles(acct: Account, project: str) -> set[str]:
+    """The roles an account holds in a Project, from its current role (FR-116: read on every request)."""
+    co2 = acct.role in CO2_ROLES
+    user = acct.kind == "user"
+    if project == "sensors":
+        return {"create"} if acct.user == "svc-importer" else set()
+    if project == "emissions-sensors":
+        return {"create", "read"} if acct.user == "svc-importer" else {"read"} if co2 else set()
+    if project == "importer":
+        return {"create"} if acct.user == "svc-importer" else {"taskcreate"} if user else set()
+    if project.startswith("workspace-"):
+        return {"create", "read"} if user and project == f"workspace-{acct.user}" else set()
+    if project.startswith("model-"):
+        restricted = project.endswith("-restricted")
+        m = project[len("model-"):-len("-restricted")] if restricted else project[len("model-"):]
+        if acct.user == f"svc-{m}":
+            return {"create", "read"}
+        if restricted:
+            return {"read", "taskcreate"} if user and co2 else {"read"} if co2 else set()
+        return {"taskcreate"} if user else set()
+    return set()
+
+
+def global_roles(acct: Account) -> set[str]:
+    """FROST's global roles: every account logs in (``user``) and may add ObservedProperties (``obspropcreate``:
+    FROST keeps them outside Projects, so no project role allows it); a service account with CO₂ reads everything."""
+    base = {"user", "obspropcreate"}
+    return base | {"read"} if acct.role == SERVICE else base
 
 
 def basic(user: str, password: str) -> str:

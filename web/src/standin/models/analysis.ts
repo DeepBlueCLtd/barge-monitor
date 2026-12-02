@@ -6,7 +6,7 @@
 // dataset its doi names. The same datastreams, schemas and control stream as the
 // Python model; a run whose sources include CO₂ is published, with its runs
 // entry, only under the restricted subsystem (FR-112), and a command naming CO₂
-// from a sender without emissions is REJECTED (FR-112a). Simpler methods: all
+// on its restricted capability only: an account allowed CO₂ tasks that one (FR-112a). Simpler methods: all
 // three algorithms are k-means, each with its own seed; changes come from a plain
 // step detector. The stand-in has no referee: its runs are unscored (FR-06e).
 import runsJson from '../../../../contracts/swe/runs-analysis.json';
@@ -14,7 +14,7 @@ import clusteringJson from '../../../../contracts/swe/controlstreams/analysis-cl
 import { datasetId } from '../csv';
 import { PyFloat } from '../py';
 import { DataRecord, M } from '../swe';
-import { CO2_ROLES, Command, Dataset, master, Model, ModelApi, QUANTITIES, Rejected, rng, Run, RunRequest, SENSORS } from './csmodel';
+import { Command, Dataset, master, Model, ModelApi, QUANTITIES, Rejected, rng, Run, RunRequest, SENSORS } from './csmodel';
 
 const KMEANS_SEED = 20310407; // Analysis's own named stream (FR-14)
 const SEEDS: Record<string, number> = { A: KMEANS_SEED, B: KMEANS_SEED + 1, C: KMEANS_SEED + 2 };
@@ -177,6 +177,7 @@ export class Analysis extends Model {
   window = null; // a run's whole data range at once
   usesCo2 = true;
   restrictedRuns = true;
+  restrictedControl = true; // Tasks naming CO₂ come on the restricted Thing's capability (FR-112a)
   control: [string, DataRecord] = ['clustering', master(clusteringJson)];
   defaults = { ...DEFAULT };
   runsMaster = master(runsJson);
@@ -239,7 +240,7 @@ export class Analysis extends Model {
       throw new Rejected('doi.sources must name at least one source with its system, output and fields');
     }
     // FR-112a: the receiver checks the sender's role, whatever the client sent.
-    if (namesCo2(srcs) && !CO2_ROLES.has(String(api.roleOf(cmd.sender ?? '') ?? ''))) throw new Rejected('a requested source is not available');
+    if (namesCo2(srcs) && !cmd.restricted) throw new Rejected('a requested source is not available'); // FR-112a: CO₂ only on the restricted capability
     if (srcs.some((s: Source) => s.fields.some((f) => reading(s, f) === null))) throw new Rejected('a requested source is not available');
   }
 

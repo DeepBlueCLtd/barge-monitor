@@ -1,0 +1,47 @@
+{
+ "type": "DataRecord",
+ "name": "record",
+ "label": "Task status",
+ "description": "status, under each receiver's Thing (the importer, each model, and a restricted Thing with a capability of its own): one observation per status report on a Task; a Task's outcome is its latest report (interfaces §9.1). The result is this record without time, as JSON.",
+ "fields": [
+  {
+   "type": "Time",
+   "name": "time",
+   "label": "Time of the report (real time)",
+   "definition": "http://www.opengis.net/def/property/OGC/0/SamplingTime",
+   "referenceFrame": "http://www.opengis.net/def/trs/BIPM/0/UTC",
+   "uom": {
+    "href": "http://www.opengis.net/def/uom/ISO-8601/0/Gregorian"
+   }
+  },
+  {
+   "type": "Count",
+   "name": "task",
+   "label": "Task",
+   "definition": "https://deepbluecltd.github.io/barge-monitor/def/task"
+  },
+  {
+   "type": "Category",
+   "name": "code",
+   "label": "Status",
+   "definition": "https://deepbluecltd.github.io/barge-monitor/def/code",
+   "codeSpace": "https://deepbluecltd.github.io/barge-monitor/def/code",
+   "constraint": {
+    "type": "AllowedTokens",
+    "values": [
+     "ACCEPTED",
+     "EXECUTING",
+     "COMPLETED",
+     "FAILED",
+     "REJECTED"
+    ]
+   }
+  },
+  {
+   "type": "Text",
+   "name": "message",
+   "label": "Message",
+   "definition": "https://deepbluecltd.github.io/barge-monitor/def/message"
+  }
+ ]
+}

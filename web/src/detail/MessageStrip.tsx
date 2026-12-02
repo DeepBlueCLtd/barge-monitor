@@ -37,10 +37,10 @@ function phrase(m: Message): string {
   const k = `${m.src}>${m.dst}`;
   switch (k) {
     case 'client>server': return `${m.letter} to the data server`;
-    case 'server>importer': return 'K pushed to the CSV importer';
+    case 'server>importer': return 'K delivered to the CSV importer over MQTT';
     case 'importer>folder': return 'S to the data folder';
     case 'folder>importer': return 'L, the CSV, back to the importer';
-    case 'importer>server': return 'I written in bulk, inside the server';
+    case 'importer>server': return 'I written in bulk, into the database';
     case 'server>client': return `${m.letter} to the display`;
     case 'models>server': return `${m.letter} from the model to the data server`;
     case 'server>models': return `${m.letter} back to the model`;

@@ -34,7 +34,7 @@ export const MOCK_FLOWS: Flow[] = [
   { id: 'client-refused', weight: 1, hops: [['client', W, 'Q'], [W, PRM, 'I'], [PRM, W, 'I'], [W, 'client', 'H']] },
   // The CSV importer reads a file from the data folder, then writes what it found and the readings.
   { id: 'import', weight: 2, hops: [['importer', 'folder', 'S'], ['folder', 'importer', 'L'], ['importer', REG, 'D'], ['importer', OBS, 'O'], ['importer', OBS, 'O']] },
-  // A command to the importer, pushed by Commands, and its status back.
+  // A Task to the importer, delivered over MQTT, and its status back.
   { id: 'command-importer', weight: 1, hops: [['client', W, 'K'], [W, CMD, 'K'], [CMD, 'importer', 'K'], ['importer', CMD, 'I'], [CMD, W, 'I'], [W, 'client', 'H']] },
   // A model is told to run: it reads observations, calls the scientific libraries and publishes its results.
   { id: 'model-run', weight: 2, hops: [[CMD, 'models', 'K'], ['models', W, 'Q'], [W, QRY, 'I'], [QRY, OBS, 'I'], [OBS, QRY, 'O'], [QRY, W, 'O'], [W, 'models', 'O'], ['models', 'scilibs', 'I'], ['scilibs', 'models', 'I'], ['models', W, 'O'], [W, 'models', 'H']] },

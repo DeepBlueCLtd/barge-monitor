@@ -35,12 +35,12 @@ export interface Message extends Captured {
 
 /** SRD §5: the nine letters, what each is and the standard it meets (FR-16: internal ones say so). */
 export const LETTERS: Record<Letter, { name: string; key: string; standard: string; isPublic: boolean; colour: string }> = {
-  Q: { name: 'Connected Systems request', key: 'Connected Systems request', standard: 'OGC API – Connected Systems', isPublic: true, colour: LETTER_COLOURS.Q },
-  D: { name: 'Discovery resource', key: 'Discovery resource', standard: 'OGC API – Connected Systems, Features, Common; SensorML; SWE Common 3.0', isPublic: true, colour: LETTER_COLOURS.D },
+  Q: { name: 'SensorThings request', key: 'SensorThings request', standard: 'OGC SensorThings API', isPublic: true, colour: LETTER_COLOURS.Q },
+  D: { name: 'Discovery resource', key: 'Discovery resource', standard: 'OGC SensorThings API Part 1', isPublic: true, colour: LETTER_COLOURS.D },
   O: { name: 'Observations', key: 'Observations, SWE JSON', standard: 'SWE Common JSON (application/swe+json)', isPublic: true, colour: LETTER_COLOURS.O },
-  K: { name: 'Command', key: 'Command', standard: 'OGC API – Connected Systems Part 2', isPublic: true, colour: LETTER_COLOURS.K },
+  K: { name: 'Task', key: 'Task', standard: 'OGC SensorThings API Part 2, over MQTT', isPublic: true, colour: LETTER_COLOURS.K },
   P: { name: 'Declared profile', key: 'Declared profile', standard: 'JSON Schema', isPublic: true, colour: LETTER_COLOURS.P },
-  H: { name: 'HTTP status', key: 'HTTP status, 401, 403', standard: 'RFC 9110', isPublic: true, colour: LETTER_COLOURS.H },
+  H: { name: 'HTTP status', key: 'HTTP status, 401, 404', standard: 'RFC 9110', isPublic: true, colour: LETTER_COLOURS.H },
   S: { name: 'File request', key: 'File request, internal', standard: 'internal, no public standard', isPublic: false, colour: LETTER_COLOURS.S },
   L: { name: 'Legacy CSV', key: 'Legacy CSV', standard: "the files' own format, no public standard", isPublic: false, colour: LETTER_COLOURS.L },
   I: { name: 'Internal object', key: 'Internal object', standard: 'internal typed object, no public standard', isPublic: false, colour: LETTER_COLOURS.I },

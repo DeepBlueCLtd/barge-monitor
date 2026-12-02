@@ -1,7 +1,7 @@
 // The control panel (§7.4, FR-49 to FR-52, FR-50a; docs/v4-interfaces.md §13.3 to §13.5). It
 // belongs to the demonstrator shell, not the system: it stands in for what happens to a
 // deployment (a server taken down, a field switched off, a misconfigured server, an instance
-// reset) and for OpenSensorHub's own administration (the admin stub). Capture can be switched
+// reset) and for FROST-Server's own administration (the admin stub). Capture can be switched
 // off to show it changes nothing (AT-18). There is no Freeze (4.7). The data folder and the
 // importer's catalogue are on their own panels (FR-109, FR-110).
 import { useState } from 'react';
@@ -40,14 +40,14 @@ function ResetInstance({ st }: { st: ControlState }) {
   );
 }
 
-/** The admin stub (docs/v4-interfaces.md §13.5, FR-115): OpenSensorHub's own administration, stood in for. */
+/** The admin stub (docs/v4-interfaces.md §13.5, FR-115): FROST-Server's own administration, stood in for. */
 const USER_ROLES: [string, string][] = [['owner', 'Owner'], ['viewer-emissions', 'Viewer with emissions'], ['viewer', 'Viewer (weather only)']];
 
 function Administration({ st }: { st: ControlState }) {
   const users = (st.accounts ?? []).filter((a) => a.kind === 'user');
   return (
     <section data-testid="admin-stub">
-      <h3>OpenSensorHub administration (stand-in)</h3>
+      <h3>FROST-Server administration (stand-in)</h3>
       <p className="hint">The owner assigns roles here (FR-115). The server reads the assignment on every request, so a change takes effect at the user’s next request (FR-116).</p>
       <table className="fields-table">
         <thead><tr><th>Account</th><th>Role</th></tr></thead>

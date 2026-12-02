@@ -1,57 +1,66 @@
-// The data server's HTTP interface: a stand-in that behaves as a configured stock
-// OpenSensorHub (FR-06c; docs/v4-interfaces.md §9; backend/barge/api.py, the reference).
-// The stand-in has no framework, so this module does what FastAPI's routing and the
-// Python `Gate` do, with the same answers and captured messages (PR-06):
+// The data server's HTTP interface: a stand-in that behaves as a configured FROST-Server (FR-06c;
+// docs/v4-interfaces.md §9; backend/barge/api.py, the reference). The stand-in has no framework, so this module
+// does what FastAPI's routing and the Python `Gate` do, with the same answers and captured messages (PR-06):
 //
-// * opaque ids; discovery by GET /systems?searchMembers=true; SensorML as
-//   application/sml+json; UCUM codes; 201 with the existing Location;
-// * one observation per POST; "NaN"; PUT, PATCH and DELETE answer 405;
-// * f= chooses the format, Accept is ignored; paging by offset, no next link in SWE JSON;
-// * refusals are HTML pages; no instance identifier and no 503 (starting or down: no answer);
-// * commands are pushed to subscribers on /api-internal (service accounts only), held 5 s;
-// * Basic authentication, 401 with WWW-Authenticate: basic; restricted resources are listed
-//   and refused with 403; create and append only under one's own systems.
-import { Account, mayReadCo2, MODEL_SERVICES } from './accounts';
-import { DEFAULT_LIMIT, MAX_LIMIT, SOSA, URN } from './constants';
-import { dumps, npRound, parseQs, PyFloat, pyFloat, qsDict } from './py';
-import { Cols, CommandRec, ControlstreamRec, DatastreamRec, Store, Subscription, SystemRec } from './resources';
-import type { Server } from './server';
+// * the subset of the OGC SensorThings API 1.1 this system uses (docs/sta-subset.md), under /v1.1: Things,
+//   Projects, (Multi)Datastreams, FeaturesOfInterest, Observations, TaskingCapabilities, Tasks, CreateObservations;
+// * integer ids; POST always creates (201 with a Location): clients look up by properties/uid and outputName first;
+// * $top (capped), $skip, $count, $orderby, $expand one level, $select with $resultFormat=dataArray, and $filter
+//   comparisons joined by `and`; anything else 400; a missing value is null; @iot.nextLink while more remain;
+// * PUT, PATCH and DELETE answer 403; errors are FROST's JSON, 401 and 403 HTML pages; no 503 (no answer at all);
+// * MQTT (§9.2): GET /mqtt?topic=… is an NDJSON stream of what FROST would publish on that topic, each message only
+//   to a subscriber who may read it (auth.mqtt.fineGrainedAuth). The stand-in's only path FROST does not have;
+// * Basic authentication, 401 with WWW-Authenticate; a Thing the account may not read is absent (404), with
+//   everything under it (the Projects plugin, §9.3).
+import { Account, globalRoles, projectRoles } from './accounts';
+import { SOSA, URN } from './constants';
+import { parseQs, qsDict } from './py';
+import { Cols, CommandRec, ControlstreamRec, DatastreamRec, FeatureRec, ProjectRec, Store, Subscription, SystemRec } from './resources';
+import { PROFILE_UID, type Server } from './server';
 import { PushStream } from './stream';
-import { DataRecord, JSON_TYPE, OBS_FORMATS, schemaResponse, SWE_JSON } from './swe';
+import type { Component, DataRecord } from './swe';
 import type { ComponentId, Letter, Tap } from './tap';
 import { iso, parseIso } from './time';
-import { badCodes } from './ucum';
 
-const CS1 = 'http://www.opengis.net/spec/ogcapi-connectedsystems-1/1.0/conf/';
-const CS2 = 'http://www.opengis.net/spec/ogcapi-connectedsystems-2/1.0/conf/';
-const CONFORMANCE = [
-  'http://www.opengis.net/spec/ogcapi-common-1/1.0/conf/core',
-  'http://www.opengis.net/spec/ogcapi-common-1/1.0/conf/json',
-  'http://www.opengis.net/spec/ogcapi-features-1/1.0/conf/core',
-  CS1 + 'system', CS1 + 'subsystem', CS1 + 'sensorml', CS1 + 'geojson',
-  CS2 + 'datastream', CS2 + 'controlstream', CS2 + 'json', CS2 + 'swecommon-json', CS2 + 'create-replace-delete',
-];
-const REASONS: Record<number, string> = {
-  400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 405: 'Method Not Allowed',
-  415: 'Unsupported Media Type', 500: 'Internal Server Error',
+export const V = '/v1.1';
+export const MQTT = '/mqtt';
+const OM = 'http://www.opengis.net/def/observationType/OGC-OM/2.0/';
+const COMPLEX = OM + 'OM_ComplexObservation';
+const OM_OBS = OM + 'OM_Observation';
+const OBS_TYPE: Record<string, string> = {
+  Quantity: OM + 'OM_Measurement', Count: OM + 'OM_CountObservation', Category: OM + 'OM_CategoryObservation',
+  Boolean: OM + 'OM_TruthObservation', Text: OM_OBS, Time: OM_OBS,
 };
-const COMMAND_STATUSES = ['ACCEPTED', 'EXECUTING', 'COMPLETED', 'FAILED', 'REJECTED'];
-export const INTERNAL = '/api-internal';
-const NDJSON = 'application/x-ndjson';
-const SML_JSON = 'application/sml+json';
-const GEO_JSON = 'application/geo+json';
-const FORMATS: Record<string, string> = {
-  json: JSON_TYPE, [JSON_TYPE]: JSON_TYPE, 'swe+json': SWE_JSON, [SWE_JSON]: SWE_JSON,
-  'sml+json': SML_JSON, [SML_JSON]: SML_JSON, geojson: GEO_JSON, [GEO_JSON]: GEO_JSON,
+const TYPE_OF: Record<string, string> = {
+  [OM + 'OM_Measurement']: 'Quantity', [OM + 'OM_CountObservation']: 'Count', [OM + 'OM_CategoryObservation']: 'Category',
+  [OM + 'OM_TruthObservation']: 'Boolean', [OM_OBS]: 'Text',
 };
 const FIELD_TYPES = new Set(['Quantity', 'Count', 'Category', 'Boolean', 'Text', 'Time']);
+const CONFORMANCE = [
+  'http://www.opengis.net/spec/iot_sensing/1.1/req/datamodel',
+  'http://www.opengis.net/spec/iot_sensing/1.1/req/resource-path/resource-path-to-entities',
+  'http://www.opengis.net/spec/iot_sensing/1.1/req/request-data',
+  'http://www.opengis.net/spec/iot_sensing/1.1/req/create-update-delete',
+  'http://www.opengis.net/spec/iot_sensing/1.1/req/data-array/data-array',
+  'http://www.opengis.net/spec/iot_sensing/1.1/req/multi-datastream',
+  'http://www.opengis.net/spec/iot_sensing/1.1/req/create-observations-via-mqtt/observations-creation',
+  'http://www.opengis.net/spec/iot_tasking/1.0/req/tasking-core',
+  'https://fraunhoferiosb.github.io/FROST-Server/extensions/DataModel-Projects.html',
+];
+const ENTITY_SETS = ['Things', 'Projects', 'Locations', 'HistoricalLocations', 'Datastreams', 'MultiDatastreams', 'Sensors',
+  'ObservedProperties', 'FeaturesOfInterest', 'Observations', 'Actuators', 'TaskingCapabilities', 'Tasks'];
+const REASONS: Record<number, string> = {
+  400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 405: 'Method Not Allowed',
+  409: 'Conflict', 415: 'Unsupported Media Type', 500: 'Internal Server Error',
+};
+const REFEREE = '/demonstrator/referee';
+const NDJSON = 'application/x-ndjson';
+const DEFAULT_TOP = 100; // FROST's defaultTop
+export const MAX_TOP = 50_000; // the deployment's maxTop (deploy/frost/frost.env); a larger $top is served capped
 const SHOWN = 4 * 4000;
 const PRECISION = 2;
 const COMPONENTS = new Set(['folder', 'importer', 'server', 'models', 'scilibs', 'client']);
-// Restricted systems, matched by unique id (§9.3): reading them, or anything under them, answers 403.
-const CO2 = /^urn:x-barge:sensor:[^:]+:co2(:|$)/;
-const RESTRICTED = /^urn:x-barge:process:[^:]+:restricted(:|$)/;
-const WORKSPACE = /^urn:x-barge:workspace:([^:]+)$/;
+const MQTT_TOPIC = /^v1\.1\/(?:(TaskingCapabilities|Datastreams|MultiDatastreams)\((\d+)\)\/)?(Tasks|Observations)$/;
 
 export interface HttpRequest {
   method: string;
@@ -67,7 +76,7 @@ export interface HttpResponse {
   status: number;
   headers: [string, string][];
   body: Uint8Array;
-  /** A push subscription: the body never ends on its own (§9.2). */
+  /** An MQTT topic: the body never ends on its own (§9.2). */
   stream?: PushStream;
 }
 
@@ -76,15 +85,11 @@ export interface ApiRuntime {
   server: Server | null;
   store: Store;
   tap: Tap;
-  holdS: number;
   running: boolean;
   accounts: { authenticate(header: string | null | undefined): Account | null };
-  hub: { subscribe(s: Subscription): Subscription; unsubscribe(s: Subscription): void; subscribers(csId: string): Subscription[] };
-  now(): number;
+  hub: { subscribe(s: Subscription): Subscription; unsubscribe(s: Subscription): void; subscribers(topic: string): Subscription[] };
   real(): number;
-  push(cs: ControlstreamRec, cmd: Record<string, unknown>): number;
-  commandStatus(cmdId: string, code: string, message?: string): unknown;
-  sleep(seconds: number): Promise<void>;
+  publish(topic: string, message: Record<string, unknown>, thing?: SystemRec | null, task?: { parameters: Record<string, unknown> } | null): number;
 }
 
 class Refusal extends Error {
@@ -104,129 +109,192 @@ function htmlEscape(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#x27;');
 }
 
-/** A refusal is an HTML page, as OpenSensorHub's are; no client may rely on its body (§9.1). */
+/** FROST's refusals: JSON from the application; HTML from the authentication filter (401, 403), as Tomcat's pages
+ * are. No client may rely on a body (§9.1). */
 function refusalPage(status: number, description: string, headers: [string, string][] = []): Reply {
-  const title = `${status} ${REASONS[status] ?? 'Error'}`;
-  return {
-    status, headers: [['content-type', 'text/html; charset=utf-8'], ...headers],
-    body: `<!doctype html><html><head><title>${title}</title></head><body><h1>${title}</h1><p>${htmlEscape(description)}</p></body></html>`,
-  };
+  if (status === 401 || status === 403) {
+    const title = `HTTP Status ${status} – ${REASONS[status] ?? 'Error'}`;
+    return {
+      status, headers: [['content-type', 'text/html; charset=utf-8'], ...headers],
+      body: `<!doctype html><html lang="en"><head><title>${title}</title></head><body><h1>${title}</h1><p>${htmlEscape(description)}</p></body></html>`,
+    };
+  }
+  return json({ code: status, type: 'error', message: description }, status, headers);
 }
 
 function json(body: unknown, status = 200, headers: [string, string][] = []): Reply {
-  return { status, headers: [['content-type', 'application/json'], ...headers], body: dumps(body) };
-}
-
-function empty(status: number, headers: [string, string][]): Reply {
-  return { status, headers, body: '' };
+  return { status, headers: [['content-type', 'application/json'], ...headers], body: JSON.stringify(body) };
 }
 
 function letterForRequest(method: string, path: string): Letter {
   const p = path.replace(/\/+$/, '');
-  if (p.startsWith('/demonstrator')) return 'I';
-  if (method === 'POST' && p.endsWith('/commands')) return 'K';
-  if ((method === 'POST' || method === 'PUT') && p.endsWith('/observations')) return 'O';
+  if (p.startsWith(REFEREE)) return 'I';
+  if (method === 'POST' && p.endsWith('/Tasks')) return 'K';
+  if (method === 'POST' && (p.endsWith('/Observations') || p.endsWith('/CreateObservations'))) return 'O';
   return 'Q';
 }
 
-function letterForResponse(status: number, path: string, ctype: string): Letter {
-  if (status >= 400) return 'H';
+function letterForResponse(status: number, path: string, query: string): Letter {
   const p = path.replace(/\/+$/, '');
-  if (p.startsWith('/demonstrator')) return 'I';
-  if (p.endsWith('/profile.json')) return 'P';
-  if (ctype.includes('swe+json') || p.endsWith('/observations')) return 'O';
+  if (status >= 400) return 'H';
+  if (p.startsWith(REFEREE)) return 'I';
+  let q = query;
+  try {
+    q = decodeURIComponent(query.replace(/\+/g, ' '));
+  } catch { /* as it is */ }
+  if (q.includes(PROFILE_UID)) return 'P';
+  if (p.endsWith('/Observations')) return 'O';
   return 'D';
 }
 
 function shown(b: Uint8Array | string): string {
   const s = typeof b === 'string' ? b : new TextDecoder().decode(b.subarray(0, SHOWN));
-  const n = typeof b === 'string' ? b.length : b.length;
+  const n = b.length;
   return n <= SHOWN ? s : s.slice(0, SHOWN) + `… (${n} bytes in all)`;
 }
 
-// --- permissions (§9.3; api.restricted_for, api.owns) -----------------------------------------
-/**
- * True when this account may not read a system (with its ancestors): listed, refused with 403. With `contents` false
- * only its description is read, and a restricted one is described to everyone: a stream's title may be known, not its
- * contents (D-351). Another user's workspace is refused whole.
- */
-export function restrictedFor(chain: SystemRec[], acct: Account, contents = true): boolean {
-  for (const s of chain) {
-    if (contents && (CO2.test(s.uid) || RESTRICTED.test(s.uid)) && !mayReadCo2(acct.role)) return true;
-    const m = WORKSPACE.exec(s.uid);
-    if (m && m[1] !== acct.user) return true;
+// --- Projects (§9.3) -------------------------------------------------------------------------------
+/** What one account may do, worked out on every request from its current role (FR-116). */
+export class Access {
+  readonly globalRoles: Set<string>;
+  private cache = new Map<number, Set<string>>();
+
+  constructor(private readonly store: Store, readonly acct: Account) {
+    this.globalRoles = globalRoles(acct);
   }
-  return false;
-}
 
-export function owns(chain: SystemRec[], acct: Account): boolean {
-  const uids = chain.map((s) => s.uid);
-  if (acct.kind === 'user') return uids.includes(`${URN}workspace:${acct.user}`);
-  if (acct.user === 'svc-importer') return uids.some((u) => u === URN + 'importer' || u.startsWith(URN + 'sensor:'));
-  const mine = `${URN}process:${acct.user.slice(4)}`;
-  return uids.some((u) => u === mine || u.startsWith(mine + ':'));
-}
-
-interface Ctx {
-  method: string;
-  rel: string;
-  q: Map<string, string>;
-  headers: Map<string, string>;
-  base: string;
-  body: Uint8Array;
-  account: Account;
-  model: string | null;
-  quiet: boolean;
-  internal: boolean;
-}
-
-const INT_RE = /^\s*[+-]?\d+\s*$/;
-
-function intParam(c: Ctx, name: string, dflt: number): number {
-  const v = c.q.get(name);
-  if (v === undefined) return dflt;
-  if (!INT_RE.test(v)) throw new Refusal(400, `${name}: Input should be a valid integer, unable to parse string as an integer`);
-  return parseInt(v, 10);
-}
-
-function interval(text: string): [number, number] {
-  let t0: number;
-  let t1: number;
-  try {
-    if (text.includes('/')) {
-      const i = text.indexOf('/');
-      const a = text.slice(0, i);
-      const b = text.slice(i + 1);
-      t0 = a === '' || a === '..' ? -Infinity : parseIso(a);
-      t1 = b === '' || b === '..' || b === 'now' ? Infinity : parseIso(b);
-    } else {
-      t0 = t1 = parseIso(text);
+  roles(pid: number): Set<string> {
+    let r = this.cache.get(pid);
+    if (!r) {
+      const p = this.store.projects.get(pid);
+      r = p ? projectRoles(this.acct, p.name) : new Set();
+      this.cache.set(pid, r);
     }
-  } catch (e) {
-    throw new Refusal(400, `time interval: ${(e as Error).message}`);
+    return r;
   }
-  if (t1 < t0) throw new Refusal(400, 'time interval: it ends before it starts');
-  return [t0, t1];
+
+  readsProject(p: ProjectRec): boolean {
+    return this.globalRoles.has('read') || p.public || this.roles(p.id).size > 0;
+  }
+
+  /** FROST's rule: the global read role, or a public Project, or any role in one of the Thing's Projects. */
+  reads(thing: SystemRec | null | undefined): boolean {
+    if (!thing) return false;
+    if (this.globalRoles.has('read')) return true;
+    return thing.projects.some((pid) => {
+      const p = this.store.projects.get(pid);
+      return !!p && (p.public || this.roles(pid).size > 0);
+    });
+  }
+
+  createsUnder(thing: SystemRec): boolean {
+    return thing.projects.some((pid) => this.roles(pid).has('create'));
+  }
+
+  tasks(thing: SystemRec): boolean {
+    return thing.projects.some((pid) => this.roles(pid).has('create') || this.roles(pid).has('taskcreate'));
+  }
 }
 
-/** api._decode: one published value, as stored. */
+// --- $filter: the comparisons this system uses (docs/sta-subset.md) --------------------------------------
+type Lit = string | number | boolean | null | { time: string };
+type Cond = [string, string, Lit];
+const OPS = new Set(['eq', 'ne', 'gt', 'ge', 'lt', 'le']);
+const FILTER_HELP = "the stand-in's $filter offers comparisons (eq, ne, gt, ge, lt, le) of a property path with a literal, joined by 'and' (docs/sta-subset.md)";
+const TOKEN = /\s*(?:('(?:[^']|'')*')|(\d{4}-\d\d-\d\dT[0-9:.]+(?:Z|[+-]\d\d:\d\d))|(-?\d+(?:\.\d+)?(?![\w-]))|([A-Za-z_@$][\w@.]*(?:\/[A-Za-z_@][\w@.]*)*))/y;
+
+export function parseFilter(text: string | undefined): Cond[] {
+  if (!text) return [];
+  const toks: [string, unknown][] = [];
+  let pos = 0;
+  while (pos < text.length) {
+    if (!text.slice(pos).trim()) break;
+    TOKEN.lastIndex = pos;
+    const m = TOKEN.exec(text);
+    if (!m || TOKEN.lastIndex === pos) throw new Refusal(400, `$filter: cannot read '${text.slice(pos, pos + 20)}'; ${FILTER_HELP}`);
+    if (m[1] !== undefined) toks.push(['lit', m[1].slice(1, -1).replace(/''/g, "'")]);
+    else if (m[2] !== undefined) toks.push(['lit', { time: m[2] }]);
+    else if (m[3] !== undefined) toks.push(['lit', Number(m[3])]);
+    else {
+      const w = m[4];
+      if (w === 'true' || w === 'false' || w === 'null') toks.push(['lit', w === 'null' ? null : w === 'true']);
+      else if (OPS.has(w) || w === 'and') toks.push(['op', w]);
+      else toks.push(['path', w]);
+    }
+    pos = TOKEN.lastIndex;
+  }
+  const out: Cond[] = [];
+  let i = 0;
+  while (i < toks.length) {
+    if (toks.length - i < 3) throw new Refusal(400, `$filter: incomplete comparison; ${FILTER_HELP}`);
+    const [[k1, path], [k2, op], [k3, val]] = toks.slice(i, i + 3);
+    if (k1 !== 'path' || k2 !== 'op' || !OPS.has(op as string) || k3 !== 'lit') throw new Refusal(400, `$filter: not a comparison; ${FILTER_HELP}`);
+    out.push([path as string, op as string, val as Lit]);
+    i += 3;
+    if (i < toks.length) {
+      if (!(toks[i][0] === 'op' && toks[i][1] === 'and')) throw new Refusal(400, `$filter: comparisons are joined by 'and' only; ${FILTER_HELP}`);
+      i += 1;
+    }
+  }
+  return out;
+}
+
+const isTime = (v: unknown): v is { time: string } => typeof v === 'object' && v !== null && 'time' in v;
+
+function cmp(a: unknown, op: string, b: Lit): boolean {
+  let x = a;
+  let y: unknown = b;
+  if (isTime(b)) {
+    y = parseIso(b.time);
+    if (typeof a === 'string') {
+      try {
+        x = parseIso(a.split('/')[0]);
+      } catch {
+        return false;
+      }
+    }
+  }
+  if (op === 'eq') return x === y || (x === undefined && y === null);
+  if (op === 'ne') return !(x === y || (x === undefined && y === null));
+  if (x === null || x === undefined || y === null) return false;
+  if (typeof x !== typeof y) return false;
+  const xx = x as number | string;
+  const yy = y as number | string;
+  return op === 'gt' ? xx > yy : op === 'ge' ? xx >= yy : op === 'lt' ? xx < yy : xx <= yy;
+}
+
+function at(entity: Record<string, unknown>, path: string): unknown {
+  let cur: unknown = entity;
+  for (let part of path.split('/')) {
+    if (part === 'id') part = '@iot.id';
+    if (typeof cur !== 'object' || cur === null || !(part in (cur as object))) return undefined;
+    cur = (cur as Record<string, unknown>)[part];
+  }
+  return cur;
+}
+
+function matches(entity: Record<string, unknown>, conds: Cond[]): boolean {
+  return conds.every(([p, op, v]) => cmp(at(entity, p), op, v));
+}
+
+// --- values ------------------------------------------------------------------------------------------
+/** api._decode: one published value, as stored (numbers as float, NaN missing; times as simulated seconds). */
 function decode(name: string, ty: string, v: unknown): unknown {
+  if (v === null || v === undefined) return ['Quantity', 'Count', 'Boolean', 'Time'].includes(ty) ? NaN : null;
   if (ty === 'Quantity') {
-    if (v === 'NaN') return NaN;
-    if (typeof v !== 'number') throw new Refusal(400, `${name}: a Quantity is a number or "NaN", not ${JSON.stringify(v ?? null)}`);
+    if (typeof v !== 'number') throw new Refusal(400, `${name}: a Quantity is a number or null, not ${JSON.stringify(v)}`);
     return v;
   }
-  if (ty === 'Count') { // OpenSensorHub refuses both "NaN" and null in a Count (D-197)
-    if (typeof v !== 'number' || !Number.isInteger(v)) throw new Refusal(400, `${name}: a Count is a whole number`);
+  if (ty === 'Count') {
+    if (typeof v !== 'number' || !Number.isInteger(v)) throw new Refusal(400, `${name}: a Count is a whole number or null`);
     return v;
   }
   if (ty === 'Boolean') {
-    if (v === null || v === undefined) return NaN;
-    if (typeof v !== 'boolean') throw new Refusal(400, `${name}: a Boolean is true or false`);
+    if (typeof v !== 'boolean') throw new Refusal(400, `${name}: a Boolean is true, false or null`);
     return v ? 1 : 0;
   }
   if (ty === 'Time') {
-    if (v === null || v === undefined || v === '') return NaN;
+    if (v === '') return NaN;
     if (typeof v !== 'string') throw new Refusal(400, `${name}: not an ISO 8601 time`);
     try {
       return parseIso(v);
@@ -234,24 +302,69 @@ function decode(name: string, ty: string, v: unknown): unknown {
       throw new Refusal(400, `${name}: not an ISO 8601 time`);
     }
   }
-  if (v !== null && v !== undefined && typeof v !== 'string') throw new Refusal(400, `${name}: a ${ty} is text`);
-  return v ?? null;
+  if (typeof v !== 'string') throw new Refusal(400, `${name}: a ${ty} is text`);
+  return v;
 }
 
-/** api._column: one column of values as JSON ("NaN" for a missing number). */
-function column(fd: Record<string, any>, v: ArrayLike<unknown>): unknown[] {
+const round2 = (x: number) => Math.round(x * 10 ** PRECISION) / 10 ** PRECISION;
+
+/** api._column: one column of values as JSON (null for a missing value). */
+function column(fd: Component, v: ArrayLike<unknown>): unknown[] {
   const ty = fd.type;
-  if (ty === 'Time') {
-    return Array.from(v, (x) => {
-      const n = x === null || x === undefined ? NaN : Number(x);
-      return Number.isFinite(n) ? iso(n) : null;
-    });
-  }
-  if (ty === 'Quantity') return Array.from(v as ArrayLike<number>, (x) => (Number.isNaN(x) ? 'NaN' : new PyFloat(npRound(x, PRECISION))));
-  if (ty === 'Count') return Array.from(v as ArrayLike<number>, (x) => (Number.isNaN(x) ? 'NaN' : Math.trunc(x)));
-  if (ty === 'Boolean') return Array.from(v as ArrayLike<number>, (x) => (Number.isNaN(x) ? null : !!x));
-  return Array.from(v, (x) => (typeof x === 'number' && Number.isNaN(x) ? null : x));
+  const num = (x: unknown) => (x === null || x === undefined ? NaN : Number(x));
+  if (ty === 'Quantity') return Array.from(v, (x) => (Number.isNaN(num(x)) ? null : round2(num(x))));
+  if (ty === 'Count') return Array.from(v, (x) => (Number.isNaN(num(x)) ? null : Math.trunc(num(x))));
+  if (ty === 'Boolean') return Array.from(v, (x) => (Number.isNaN(num(x)) ? null : !!num(x)));
+  if (ty === 'Time') return Array.from(v, (x) => (Number.isFinite(num(x)) ? iso(num(x)) : null));
+  return Array.from(v, (x) => (typeof x === 'number' && Number.isNaN(x) ? null : x ?? null));
 }
+
+function uom(f: Component): Record<string, string | null> {
+  const code = f.uom?.code;
+  if (f.type === 'Quantity' && code) return { name: code, symbol: code, definition: `http://unitsofmeasure.org/ucum.html#para-${code}` };
+  return { name: null, symbol: null, definition: null };
+}
+
+// --- resource paths ---------------------------------------------------------------------------------------
+const SEGMENT = /^([A-Za-z]+)(?:\((\d+|'[^']*')\))?$/;
+
+function parsePath(rel: string): [string, number | null][] {
+  const out: [string, number | null][] = [];
+  for (const p of rel.split('/').filter(Boolean)) {
+    const m = SEGMENT.exec(p);
+    if (!m) throw new Refusal(404, `Path is not valid: ${p}`);
+    if (m[2] !== undefined && m[2].startsWith("'")) throw new Refusal(404, 'Not Found'); // ids are integers here
+    out.push([m[1], m[2] !== undefined ? parseInt(m[2], 10) : null]);
+  }
+  return out;
+}
+
+interface Opts {
+  top: number;
+  skip: number;
+  count: boolean;
+  filter: Cond[];
+  expand: string[];
+  orderby: string;
+  select: string[];
+  dataArray: boolean;
+}
+
+interface Ctx {
+  method: string;
+  rel: string;
+  query: string;
+  q: Map<string, string>;
+  pairs: [string, string][];
+  base: string;
+  body: Uint8Array;
+  account: Account;
+  access: Access;
+  model: string | null;
+  quiet: boolean;
+}
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 export class Api {
   constructor(private readonly rt: ApiRuntime) {}
@@ -270,14 +383,7 @@ export class Api {
     if (!rt.running) return null;
     const tap = rt.tap;
     const method = req.method.toUpperCase();
-    let root = req.rootPath || '';
-    let rel = req.path || '/';
-    let internal = root.endsWith(INTERNAL);
-    if (!internal && (rel === INTERNAL || rel.startsWith(INTERNAL + '/'))) { // served at the site's root
-      internal = true;
-      root += INTERNAL;
-      rel = rel.slice(INTERNAL.length) || '/';
-    }
+    const rel = req.path || '/';
     const headers = new Map<string, string>();
     for (const [k, v] of req.headers) headers.set(k.toLowerCase(), v);
     const body = req.body ?? new Uint8Array(0);
@@ -288,23 +394,21 @@ export class Api {
     const who: ComponentId = model ? 'models' : (acct && COMPONENTS.has(acct.component) ? acct.component : 'client') as ComponentId;
     const opts = { model: model ?? undefined, quiet };
     const hopText = headers.get('x-tap-hop') ?? '1';
-    const where = internal ? INTERNAL : '';
-    const ask = `${method} ${where}${rel}${req.query ? '?' + req.query : ''}`;
+    const ask = `${method} ${rel}${req.query ? '?' + req.query : ''}`;
     let prev = tap.beginChain(headers.get('x-tap-chain') ?? null, /^\d+$/.test(hopText) ? parseInt(hopText, 10) : 1);
     const chainId = tap.chainId();
     tap.emit(who, 'server', letterForRequest(method, rel), model ? `${model}: ${ask}` : ask,
-      ask + (auth ? `\nAuthorization: ${auth}` : '') + (body.length ? '\n\n' + shown(body) : ''), opts);
+      quiet ? null : ask + (auth ? `\nAuthorization: ${auth}` : '') + (body.length ? '\n\n' + shown(body) : ''), opts);
     let hops = tap.endChain(prev);
 
     let resp: Reply;
-    if (!acct) { // as OpenSensorHub answers; the relay drops WWW-Authenticate (D-226)
-      resp = refusalPage(401, 'valid credentials are needed', [['www-authenticate', 'basic']]);
-    } else if (internal && acct.kind !== 'service') { // the internal endpoint is for the server's own processes (D-223)
-      resp = refusalPage(403, 'the internal endpoint is for service accounts only');
+    if (!acct) { // as FROST's filter answers; the relay drops WWW-Authenticate (D-226)
+      resp = refusalPage(401, 'valid credentials are needed', [['www-authenticate', 'Basic realm="FROST-Server"']]);
     } else {
+      const pairs = parseQs(req.query || '');
       const ctx: Ctx = {
-        method, rel, q: qsDict(parseQs(req.query || '')), headers, body, account: acct, model, quiet, internal,
-        base: (req.origin + root).replace(/\/+$/, ''),
+        method, rel, query: req.query || '', q: qsDict(pairs), pairs, body, account: acct, access: new Access(this.store, acct),
+        model, quiet, base: (req.origin + (req.rootPath || '')).replace(/\/+$/, ''),
       };
       try {
         resp = await this.route(ctx);
@@ -318,496 +422,687 @@ export class Api {
     if (!resp.stream) out.push(['content-length', String(payload.length)]);
     out.push(['x-tap-hops', String(hops + 1)]);
     prev = tap.beginChain(chainId, hops); // the response is on its request's chain
-    const ctype = out.find(([k]) => k === 'content-type')?.[1] ?? '';
-    const summary = `${resp.status} ${where}${rel}` + (resp.stream ? ' (subscribed)' : '');
-    tap.emit('server', who, letterForResponse(resp.status, rel, ctype), model ? `${model}: ${summary}` : summary,
-      resp.stream ? 'push subscription open: commands follow as they are sent' : shown(resp.body), opts);
+    const summary = `${resp.status} ${rel}` + (resp.stream ? ' (subscribed)' : '');
+    tap.emit('server', who, letterForResponse(resp.status, rel, req.query || ''), model ? `${model}: ${summary}` : summary,
+      quiet ? null : resp.stream ? 'MQTT topic open: messages follow as they are published' : shown(resp.body), opts);
     hops = tap.endChain(prev);
     return { status: resp.status, headers: out, body: method === 'HEAD' ? new Uint8Array(0) : payload, stream: resp.stream };
   }
 
-  // --- routing ---------------------------------------------------------------------------------
+  // --- routing ---------------------------------------------------------------------------------------
   private async route(c: Ctx): Promise<Reply> {
     const m = c.method;
-    const seg = c.rel.split('/').filter(Boolean);
-    const [a, b, d] = seg;
-    const get = m === 'GET';
-    const nope = (): never => {
-      if (m === 'PUT' || m === 'PATCH' || m === 'DELETE') throw new Refusal(405, `${m} is not allowed: nothing is replaced or deleted`);
-      if (m !== 'GET') throw new Refusal(405, `${m} ${c.rel} is not allowed`);
-      throw new Refusal(404, `no resource at ${c.rel}`);
+    if (c.rel.startsWith(REFEREE + '/') && m === 'POST') return this.referee(c, c.rel.slice(REFEREE.length + 1));
+    if (c.rel === MQTT) {
+      if (m !== 'GET') throw new Refusal(405, `${m} is not allowed here`);
+      return this.mqtt(c);
+    }
+    if (m === 'PUT' || m === 'PATCH' || m === 'DELETE') { // no account holds an update or delete role (D-224)
+      throw new Refusal(403, `${m} is not allowed for this account: nothing is replaced or deleted`);
+    }
+    if (!(c.rel === V || c.rel.startsWith(V + '/'))) throw new Refusal(404, `Not Found: ${c.rel}`);
+    const segs = parsePath(c.rel.slice(V.length));
+    if (!segs.length) {
+      if (m !== 'GET') throw new Refusal(405, `${m} is not allowed here`);
+      return json({ value: ENTITY_SETS.map((n) => ({ name: n, url: `${c.base}${V}/${n}` })), serverSettings: { conformance: CONFORMANCE } });
+    }
+    if (m === 'POST') return this.post(c, segs);
+    if (m !== 'GET' && m !== 'HEAD') throw new Refusal(405, `${m} is not allowed here`);
+    return json(this.get(c, segs));
+  }
+
+  // --- entities as served ---------------------------------------------------------------------------------
+  private selfLink(c: Ctx, kind: string, id: number): string {
+    return `${c.base}${V}/${kind}(${id})`;
+  }
+
+  private nav(c: Ctx, kind: string, id: number, ...names: string[]): Record<string, string> {
+    return Object.fromEntries(names.map((n) => [`${n}@iot.navigationLink`, `${c.base}${V}/${kind}(${id})/${n}`]));
+  }
+
+  private thingJson(c: Ctx, s: SystemRec, expand: string[] = []): Record<string, unknown> {
+    const props: Record<string, unknown> = { uid: s.uid, definition: s.feature, assetType: s.asset, ...s.properties };
+    // The profile is always there (FR-41); an honest server claims it only while its offering meets it, and a
+    // misconfigured one claims it all the same (D-210): properties/claimed. FROST holds what configure.py wrote.
+    if (s.uid === PROFILE_UID) props.claimed = this.srv().claimsProfile();
+    if (s.parent) props.parent = s.parent;
+    const out: Record<string, unknown> = {
+      '@iot.selfLink': this.selfLink(c, 'Things', s.id), '@iot.id': s.id, name: s.label, description: s.description,
+      properties: props,
+      ...this.nav(c, 'Things', s.id, 'Locations', 'HistoricalLocations', 'Datastreams', 'MultiDatastreams', 'TaskingCapabilities', 'Projects'),
     };
-    if (seg.length === 0) return get ? this.landing(c) : nope();
-    if (seg.length === 1 && a === 'conformance') return get ? this.conformance() : nope();
-    if (seg.length === 1 && a === 'profile.json') return get ? json(this.srv().profile) : nope();
-    if (a === 'collections') {
-      if (seg.length === 1 && get) return this.collections(c);
-      if (seg.length === 2 && get) return this.collection(c, b);
-      if (seg.length === 3 && d === 'items' && get) return this.collectionItems(c, b);
-      return nope();
+    for (const e of expand) {
+      if (e === 'Datastreams') out[e] = this.streamsOf(s.id, 'ds').map((d) => this.dsJson(c, d));
+      else if (e === 'MultiDatastreams') out[e] = this.streamsOf(s.id, 'md').map((d) => this.dsJson(c, d));
+      else if (e === 'TaskingCapabilities') out[e] = this.capsOf(s.id).map((x) => this.tcJson(c, x));
+      else if (e === 'Projects') out[e] = this.projectsOf(c, s).map((p) => this.projectJson(c, p));
+      else throw new Refusal(400, `$expand: ${e} is not offered on Things`);
     }
-    if (a === 'systems') {
-      if (seg.length === 1) return get ? this.systemsList(c) : m === 'POST' ? this.createSystem(c, null) : nope();
-      const s = this.store.systems.get(b);
-      if (!s) {
-        if (m === 'PUT' || m === 'PATCH' || m === 'DELETE') nope();
-        throw new Refusal(404, `system ${b} not found`);
-      }
-      if (seg.length === 2) return get ? this.system(c, s) : nope();
-      if (seg.length === 3 && d === 'subsystems') {
-        if (get) return this.subsystems(c, s);
-        if (m === 'POST') {
-          this.readable(c, s.id);
-          return this.createSystem(c, s.id);
-        }
-      }
-      if (seg.length === 3 && d === 'datastreams') {
-        if (get) return this.dsList(c, [...this.store.datastreams.values()].filter((x) => x.system === s.id), `/systems/${s.id}/datastreams`);
-        if (m === 'POST') return this.createDatastream(c, s);
-      }
-      if (seg.length === 3 && d === 'controlstreams') {
-        if (get) return this.csList(c, [...this.store.controlstreams.values()].filter((x) => x.system === s.id), `/systems/${s.id}/controlstreams`);
-        if (m === 'POST') return this.createControlstream(c, s);
-      }
-      return nope();
+    return out;
+  }
+
+  private projectsOf(c: Ctx, s: SystemRec): ProjectRec[] {
+    return s.projects.map((p) => this.store.projects.get(p)).filter((p): p is ProjectRec => !!p && c.access.readsProject(p));
+  }
+
+  private projectJson(c: Ctx, p: ProjectRec): Record<string, unknown> {
+    return { '@iot.selfLink': this.selfLink(c, 'Projects', p.id), '@iot.id': p.id, name: p.name, description: p.description,
+      public: p.public, properties: {}, ...this.nav(c, 'Projects', p.id, 'Things') };
+  }
+
+  private featureJson(c: Ctx, f: FeatureRec): Record<string, unknown> {
+    return { '@iot.selfLink': this.selfLink(c, 'FeaturesOfInterest', f.id), '@iot.id': f.id, name: f.name,
+      description: f.description, encodingType: 'application/geo+json', feature: { type: 'Point', coordinates: [0, 0] },
+      properties: { uid: f.uid } };
+  }
+
+  private streamsOf(thingId: number, kind: 'ds' | 'md'): DatastreamRec[] {
+    return [...this.store.datastreams.values()].filter((d) => d.system === thingId && d.kind === kind && this.srv().served(d));
+  }
+
+  private capsOf(thingId: number): ControlstreamRec[] {
+    return [...this.store.controlstreams.values()].filter((x) => x.system === thingId);
+  }
+
+  private dsJson(c: Ctx, d: DatastreamRec, expand: string[] = []): Record<string, unknown> {
+    const rec = this.srv().visible(d);
+    const fields = rec.fields.filter((f) => !(f.type === 'Time' && f.name === 'time'));
+    const span = this.srv().timeRange(d);
+    const times = span ? `${iso(span[0])}/${iso(span[1])}` : null;
+    const kind = d.kind === 'md' ? 'MultiDatastreams' : 'Datastreams';
+    const props: Record<string, unknown> = { outputName: d.outputName };
+    const out: Record<string, unknown> = { '@iot.selfLink': this.selfLink(c, kind, d.id), '@iot.id': d.id, name: d.name,
+      description: d.description || d.name };
+    if (d.kind === 'md') {
+      out.observationType = COMPLEX;
+      out.multiObservationDataTypes = fields.map((f) => OBS_TYPE[f.type]);
+      out.unitOfMeasurements = fields.map(uom);
+      props.fields = fields;
+    } else {
+      out.observationType = OM_OBS;
+      out.unitOfMeasurement = uom({ type: 'Text', name: '' });
+      props.resultSchema = { ...rec, fields };
     }
-    if (a === 'datastreams') {
-      if (seg.length === 1) return get ? this.dsList(c, [...this.store.datastreams.values()], '/datastreams') : nope();
-      if (m !== 'GET' && m !== 'POST') nope();
-      const ds = this.getDs(b, m === 'POST');
-      if (seg.length === 2 && get) {
-        this.readable(c, ds.system, false);
-        return json(this.dsJson(c, ds));
-      }
-      if (seg.length === 3 && d === 'schema' && get) {
-        this.readable(c, ds.system, false);
-        return json(schemaResponse(this.srv().visible(ds), this.fmt(c.q.get('obsFormat') ?? c.q.get('f'), JSON_TYPE, OBS_FORMATS)));
-      }
-      if (seg.length === 3 && d === 'observations') return get ? this.observations(c, ds) : this.postObservation(c, ds);
-      return nope();
+    Object.assign(out, { phenomenonTime: times, resultTime: times, properties: props,
+      ...this.nav(c, kind, d.id, 'Thing', 'Sensor', d.kind === 'md' ? 'ObservedProperties' : 'ObservedProperty', 'Observations') });
+    for (const e of expand) {
+      if (e === 'Thing') out.Thing = this.thingJson(c, this.store.systems.get(d.system)!);
+      else if (e === 'ObservedProperties' || e === 'ObservedProperty') {
+        const ops = fields.map(opJson);
+        out[e] = d.kind === 'md' ? ops : ops.slice(0, 1);
+      } else throw new Refusal(400, `$expand: ${e} is not offered on ${kind}`);
     }
-    if (a === 'controlstreams') {
-      if (seg.length === 1) return get ? this.csList(c, [...this.store.controlstreams.values()], '/controlstreams') : nope();
-      if (m !== 'GET' && m !== 'POST') nope();
-      const cs = this.getCs(b);
-      if (seg.length === 2 && get) {
-        this.readable(c, cs.system, false);
-        return json(this.csJson(c, cs));
-      }
-      if (seg.length === 3 && d === 'schema' && get) {
-        this.readable(c, cs.system, false);
-        return json({ commandFormat: JSON_TYPE, parametersSchema: cs.schema });
-      }
-      if (seg.length === 3 && d === 'commands') return get ? this.commands(c, cs) : this.postCommand(c, cs);
-      if (seg.length === 3 && d === 'status') return get ? this.statusList(c, cs) : this.postStatus(c, cs);
-      return nope();
+    return out;
+  }
+
+  private tcJson(c: Ctx, x: ControlstreamRec, expand: string[] = []): Record<string, unknown> {
+    const out: Record<string, unknown> = { '@iot.selfLink': this.selfLink(c, 'TaskingCapabilities', x.id), '@iot.id': x.id,
+      name: x.name, description: x.description || x.name, taskingParameters: x.schema, properties: { inputName: x.inputName },
+      ...this.nav(c, 'TaskingCapabilities', x.id, 'Thing', 'Actuator', 'Tasks') };
+    for (const e of expand) {
+      if (e === 'Thing') out.Thing = this.thingJson(c, this.store.systems.get(x.system)!);
+      else throw new Refusal(400, `$expand: ${e} is not offered on TaskingCapabilities`);
     }
-    if (a === 'commands' && seg.length >= 2 && get) {
-      const cmd = this.store.commands.get(b);
-      if (!cmd) throw new Refusal(404, `command ${b} not found`);
-      this.readable(c, this.getCs(cmd['controlstream@id']).system);
-      if (seg.length === 2) return json(this.commandJson(c, cmd));
-      if (seg.length === 3 && d === 'status') return json({ items: cmd.status });
+    return out;
+  }
+
+  taskJson(c: { base: string }, k: CommandRec): Record<string, unknown> {
+    return { '@iot.selfLink': `${c.base}${V}/Tasks(${k.id})`, '@iot.id': k.id, creationTime: k.creationTime,
+      taskingParameters: k.parameters, 'TaskingCapability@iot.navigationLink': `${c.base}${V}/Tasks(${k.id})/TaskingCapability` };
+  }
+
+  // --- query options ---------------------------------------------------------------------------------------
+  private options(c: Ctx): Opts {
+    const q = c.q;
+    const allowed = new Set(['$top', '$skip', '$count', '$orderby', '$filter', '$expand', '$select', '$resultFormat']);
+    const bad = [...q.keys()].filter((k) => k.startsWith('$') && !allowed.has(k));
+    if (bad.length) throw new Refusal(400, `query option ${bad[0]} is not offered by the stand-in (docs/sta-subset.md)`);
+    const int = (k: string, dflt: number) => {
+      const v = q.get(k);
+      if (v === undefined) return dflt;
+      if (!/^\s*-?\d+\s*$/.test(v)) throw new Refusal(400, '$top and $skip are whole numbers');
+      return parseInt(v, 10);
+    };
+    const top = int('$top', DEFAULT_TOP);
+    const skip = int('$skip', 0);
+    if (top < 0 || skip < 0) throw new Refusal(400, '$top and $skip are zero or more');
+    const expand = (q.get('$expand') ?? '').split(',').map((e) => e.trim()).filter(Boolean);
+    if (expand.some((e) => e.includes('(') || e.includes('/'))) throw new Refusal(400, '$expand: the stand-in expands navigation properties one level, without options');
+    return { top: Math.min(top, MAX_TOP), skip, count: (q.get('$count') ?? '').toLowerCase() === 'true',
+      filter: parseFilter(q.get('$filter')), expand, orderby: (q.get('$orderby') ?? '').trim(),
+      select: (q.get('$select') ?? '').split(',').map((s) => s.trim()).filter(Boolean),
+      dataArray: (q.get('$resultFormat') ?? '') === 'dataArray' };
+  }
+
+  private nextLink(c: Ctx, o: Opts, more: boolean): string | null {
+    if (!more) return null;
+    const params = new Map(c.q);
+    params.set('$top', String(o.top));
+    params.set('$skip', String(o.skip + o.top));
+    const enc = (v: string) => encodeURIComponent(v).replace(/%2C/g, ',').replace(/%24/g, '$').replace(/%2F/g, '/')
+      .replace(/%3A/g, ':').replace(/%28/g, '(').replace(/%29/g, ')');
+    return `${c.base}${c.rel}?` + [...params].map(([k, v]) => `${k}=${enc(v)}`).join('&');
+  }
+
+  private collection(c: Ctx, items: Record<string, unknown>[], o: Opts): Record<string, unknown> {
+    let xs = items.filter((x) => matches(x, o.filter));
+    if (o.orderby) {
+      const m = /^(@?iot\.id|id|name|properties\/\w+)(?:\s+(asc|desc))?$/.exec(o.orderby);
+      if (!m) throw new Refusal(400, `$orderby '${o.orderby}' is not offered here`);
+      const key = ['id', '@iot.id', 'iot.id'].includes(m[1]) ? 'id' : m[1];
+      const val = (x: Record<string, unknown>) => at(x, key) as number | string | undefined;
+      xs = [...xs].sort((a, b) => {
+        const va = val(a);
+        const vb = val(b);
+        if ((va == null) !== (vb == null)) return va == null ? 1 : -1;
+        if (va == null || vb == null) return 0;
+        return va < vb ? -1 : va > vb ? 1 : 0;
+      });
+      if (m[2] === 'desc') xs.reverse();
     }
-    if (a === 'demonstrator' && b === 'referee' && seg.length === 3 && m === 'POST') return this.referee(c, d);
-    return nope();
+    const total = xs.length;
+    const out: Record<string, unknown> = {};
+    if (o.count) out['@iot.count'] = total;
+    const nl = this.nextLink(c, o, total > o.skip + o.top);
+    if (nl) out['@iot.nextLink'] = nl;
+    out.value = xs.slice(o.skip, o.skip + o.top);
+    return out;
   }
 
-  // --- helpers ---------------------------------------------------------------------------------
-  private link(c: Ctx, href: string, rel: string, type = JSON_TYPE) {
-    return { href: c.base + href, rel, type };
+  // --- lookups -----------------------------------------------------------------------------------------
+  private thing(c: Ctx, tid: number): SystemRec {
+    const s = this.store.systems.get(tid);
+    if (!s || !c.access.reads(s)) throw new Refusal(404, 'Not Found'); // absent, whether or not it exists (FR-93)
+    return s;
   }
 
-  private page(c: Ctx, items: unknown[], path: string) {
-    const limit = intParam(c, 'limit', DEFAULT_LIMIT);
-    const offset = intParam(c, 'offset', 0);
-    if (limit < 1 || offset < 0) throw new Refusal(400, 'limit must be at least 1 and offset zero or more');
-    const links = [this.link(c, path, 'self')];
-    if (offset + limit < items.length) links.push(this.link(c, `${path}${path.includes('?') ? '&' : '?'}limit=${limit}&offset=${offset + limit}`, 'next'));
-    return { items: items.slice(offset, offset + limit), links };
-  }
-
-  private fmt(f: string | undefined, dflt: string, allowed: string[]): string {
-    if (f === undefined) return dflt; // Accept is ignored, as OpenSensorHub ignores it (§9.1)
-    const norm = FORMATS[f.trim()];
-    if (!allowed.includes(norm)) throw new Refusal(400, `format ${f} is not offered here; offered: ${allowed.join(', ')}`);
-    return norm;
-  }
-
-  /** 403 when the account may not read the system (listed, refused: §9.3); `contents` false: its description only (D-351). */
-  private readable(c: Ctx, sid: string, contents = true): SystemRec[] {
-    const chain = this.store.chain(sid);
-    if (restrictedFor(chain, c.account, contents)) throw new Refusal(403, 'this account may not read this resource');
-    return chain;
-  }
-
-  private writable(c: Ctx, sid: string): void {
-    if (!owns(this.store.chain(sid), c.account)) throw new Refusal(403, 'create and append only under your own systems');
-  }
-
-  private getDs(id: string, hidden = false): DatastreamRec {
-    const d = this.store.datastreams.get(id);
-    if (!d || !(hidden || this.srv().served(d))) throw new Refusal(404, `datastream ${id} not found`);
+  private stream(c: Ctx, kind: 'ds' | 'md', did: number): DatastreamRec {
+    const d = this.store.datastreams.get(did);
+    if (!d || d.kind !== kind || !this.srv().served(d) || !c.access.reads(this.store.systems.get(d.system))) throw new Refusal(404, 'Not Found');
     return d;
   }
 
-  private getCs(id: string): ControlstreamRec {
-    const cs = this.store.controlstreams.get(id);
-    if (!cs || cs.replaced) throw new Refusal(404, `control stream ${id} not found`);
-    return cs;
+  /** A stream to write to: one with every output switched off still takes its model's observations (FR-52). */
+  private streamAny(c: Ctx, kind: 'ds' | 'md', did: number): DatastreamRec {
+    const d = this.store.datastreams.get(did);
+    if (!d || d.kind !== kind || !c.access.reads(this.store.systems.get(d.system))) throw new Refusal(404, 'Not Found');
+    return d;
   }
 
-  private jsonBody(c: Ctx): any {
-    const text = new TextDecoder().decode(c.body);
-    try {
-      return JSON.parse(text || 'null');
-    } catch {
-      throw new Refusal(400, 'the request body must be JSON');
+  private cap(c: Ctx, cid: number): ControlstreamRec {
+    const x = this.store.controlstreams.get(cid);
+    if (!x || !c.access.reads(this.store.systems.get(x.system))) throw new Refusal(404, 'Not Found');
+    return x;
+  }
+
+  private task(c: Ctx, kid: number): CommandRec {
+    const k = this.store.commands.get(kid);
+    if (!k) throw new Refusal(404, 'Not Found');
+    this.cap(c, k['controlstream@id']);
+    return k;
+  }
+
+  private refId(body: unknown, name: string, required = true): number | null {
+    const v = isObj(body) ? body[name] : undefined;
+    if (v === undefined || v === null) {
+      if (required) throw new Refusal(400, `Missing required property '${name}'`);
+      return null;
     }
-  }
-
-  private created(c: Ctx, href: string): Reply {
-    return empty(201, [['location', c.base + href]]);
-  }
-
-  // --- discovery --------------------------------------------------------------------------------
-  private landing(c: Ctx): Reply {
-    return json({
-      title: 'Canal barge weather demonstrator',
-      description: "A stand-in for OpenSensorHub's Connected Systems API. Everything is fictional.",
-      links: [this.link(c, '/', 'self'), this.link(c, '/conformance', 'conformance'), this.link(c, '/collections', 'data'),
-        this.link(c, '/systems', 'systems'), this.link(c, '/datastreams', 'datastreams'), this.link(c, '/controlstreams', 'controlstreams')],
-    });
-  }
-
-  private conformance(): Reply {
-    const claims = [...CONFORMANCE];
-    if (this.srv().claimsProfile()) claims.push(this.srv().profile.id);
-    return json({ conformsTo: claims });
-  }
-
-  private collectionJson(c: Ctx, cid: string) {
-    const items = cid === 'all_systems' ? '/systems' : `/collections/${cid}/items`;
-    return { id: cid, title: cid === 'all_systems' ? 'All systems' : 'All datastreams', itemType: cid === 'all_systems' ? 'feature' : 'Datastream',
-      links: [this.link(c, `/collections/${cid}`, 'self'), this.link(c, items, 'items')] };
-  }
-
-  private collections(c: Ctx): Reply {
-    return json({ links: [this.link(c, '/collections', 'self')], collections: ['all_systems', 'all_datastreams'].map((x) => this.collectionJson(c, x)) });
-  }
-
-  private collection(c: Ctx, cid: string): Reply {
-    if (cid !== 'all_systems' && cid !== 'all_datastreams') throw new Refusal(404, `collection ${cid} not found`);
-    return json(this.collectionJson(c, cid));
-  }
-
-  private collectionItems(c: Ctx, cid: string): Reply {
-    if (cid === 'all_systems') throw new Refusal(400, "Invalid resource name: 'items'"); // as OpenSensorHub (D-193)
-    if (cid === 'all_datastreams') return this.dsList(c, [...this.store.datastreams.values()], `/collections/${cid}/items`);
-    throw new Refusal(404, `collection ${cid} not found`);
-  }
-
-  // --- systems ---------------------------------------------------------------------------------
-  private systemJson(c: Ctx, s: SystemRec, form: string, listed = true) {
-    const links = [this.link(c, `/systems/${s.id}`, 'self'), this.link(c, `/systems/${s.id}/datastreams`, 'datastreams'),
-      this.link(c, `/systems/${s.id}/subsystems`, 'subsystems'), this.link(c, `/systems/${s.id}/controlstreams`, 'controlstreams')];
-    if (s.parent && !listed) links.push(this.link(c, `/systems/${s.parent}`, 'parent')); // a listing carries no parent link (D-193)
-    if (form === SML_JSON || form === JSON_TYPE) {
-      return { type: ['Process', 'Simulation', 'Other'].includes(s.asset) ? 'SimpleProcess' : 'PhysicalSystem', id: s.id, uniqueId: s.uid,
-        label: s.label, description: s.description, definition: s.feature, assetType: s.asset, links };
+    if (!isObj(v) || typeof v['@iot.id'] !== 'number' || !Number.isInteger(v['@iot.id'])) {
+      throw new Refusal(400, `${name}: a reference {"@iot.id": n} to an existing entity is needed here`);
     }
-    return { type: 'Feature', id: s.id, geometry: null,
-      properties: { featureType: s.feature, uid: s.uid, name: s.label, description: s.description, assetType: s.asset }, links };
+    return v['@iot.id'] as number;
   }
 
-  private systemsList(c: Ctx): Reply {
-    const form = this.fmt(c.q.get('f'), GEO_JSON, [GEO_JSON, SML_JSON, JSON_TYPE]);
-    const all = ['true', '1', 'yes', 'on'].includes((c.q.get('searchMembers') ?? '').toLowerCase());
-    const items = [...this.store.systems.values()].filter((s) => all || !s.parent).map((s) => this.systemJson(c, s, form));
-    return json(this.page(c, items, '/systems' + (all ? '?searchMembers=true' : '')));
-  }
-
-  private system(c: Ctx, s: SystemRec): Reply {
-    const form = this.fmt(c.q.get('f'), GEO_JSON, [GEO_JSON, SML_JSON, JSON_TYPE]);
-    this.readable(c, s.id, false);
-    return json(this.systemJson(c, s, form, false));
-  }
-
-  private subsystems(c: Ctx, s: SystemRec): Reply {
-    const form = this.fmt(c.q.get('f'), GEO_JSON, [GEO_JSON, SML_JSON, JSON_TYPE]);
-    this.readable(c, s.id, false);
-    const items = [...this.store.systems.values()].filter((x) => x.parent === s.id).map((x) => this.systemJson(c, x, form));
-    return json(this.page(c, items, `/systems/${s.id}/subsystems`));
-  }
-
-  private createSystem(c: Ctx, parent: string | null): Reply {
-    const a = c.account;
-    const body = this.jsonBody(c);
-    const ctype = (c.headers.get('content-type') ?? JSON_TYPE).split(';')[0].trim().toLowerCase();
-    const kind = body && typeof body === 'object' ? body.type : undefined;
-    // D-194: SensorML is sent as application/sml+json; anything else is read as GeoJSON, as OpenSensorHub does.
-    if (ctype === SML_JSON && kind === 'Feature') throw new Refusal(400, 'a SensorML description cannot be a GeoJSON Feature');
-    if (ctype !== SML_JSON && kind !== 'Feature') throw new Refusal(400, "The type of a GeoJSON feature must be 'Feature' (send SensorML as application/sml+json)");
-    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Refusal(400, 'a system must be SensorML JSON or a GeoJSON feature');
-    const props = body.properties && typeof body.properties === 'object' ? body.properties : {};
-    const uid = body.uniqueId ?? props.uid;
-    const label = body.label ?? body.name ?? props.name;
-    if (typeof uid !== 'string' || !uid || typeof label !== 'string') throw new Refusal(400, 'a system needs a uniqueId and a label');
-    if (parent === null) {
-      if (!(a.user === 'svc-importer' && uid === URN + 'importer')) throw new Refusal(403, 'this account may not create a top-level system');
-    } else {
-      const chain = this.store.chain(parent);
-      const registering = MODEL_SERVICES.includes(a.user) && chain[0]?.uid === URN + 'process:models' && uid === `${URN}process:${a.user.slice(4)}`;
-      if (!(registering || owns(chain, a))) throw new Refusal(403, 'this account may not create a system here');
-    }
-    const [s] = this.store.addSystem(uid, label, body.description ?? props.description ?? '', body.definition ?? props.featureType ?? SOSA + 'System',
-      body.assetType ?? props.assetType ?? 'Process', parent, a.user);
-    return this.created(c, `/systems/${s.id}`);
-  }
-
-  // --- datastreams and observations --------------------------------------------------------------
-  private dsJson(c: Ctx, d: DatastreamRec) {
-    const rec = this.srv().visible(d);
-    const props = rec.fields.filter((f) => !(f.type === 'Time' && f.name === 'time'))
-      .map((f) => ({ definition: f.definition ?? '', label: f.label ?? f.name, name: f.name }));
-    const span = this.srv().timeRange(d);
-    const spanIso = span ? [iso(span[0]), iso(span[1])] : null;
-    const now = new Date(Math.floor(this.rt.real()) * 1000).toISOString().slice(0, 19) + 'Z';
-    const times = spanIso ? { validTime: spanIso, phenomenonTime: spanIso, resultTime: spanIso } : { validTime: [now, now] };
-    return {
-      id: d.id, name: d.name, outputName: d.outputName, 'system@id': d.system, 'system@link': { href: c.base + `/systems/${d.system}` },
-      ...times, resultType: 'record', live: false, formats: [...OBS_FORMATS], observedProperties: props,
-      links: [this.link(c, `/datastreams/${d.id}`, 'self'), this.link(c, `/datastreams/${d.id}/schema?obsFormat=application%2Fswe%2Bjson`, 'schema'),
-        this.link(c, `/datastreams/${d.id}/observations`, 'observations')],
-    };
-  }
-
-  private dsList(c: Ctx, list: DatastreamRec[], path: string): Reply {
-    return json(this.page(c, list.filter((d) => this.srv().served(d)).map((d) => this.dsJson(c, d)), path));
-  }
-
-  private createDatastream(c: Ctx, s: SystemRec): Reply {
-    this.readable(c, s.id);
-    this.writable(c, s.id);
-    const body = this.jsonBody(c);
-    const rec = body?.schema?.recordSchema;
-    const out = body?.outputName;
-    if (!rec || typeof rec !== 'object' || !Array.isArray(rec.fields) || !rec.fields.length || typeof out !== 'string' || !out) {
-      throw new Refusal(400, 'a datastream needs an outputName and a SWE Common DataRecord');
-    }
-    const bad = badCodes(rec);
-    if (bad.length) throw new Refusal(400, `Invalid UCUM code '${bad[0]}'`); // D-195
-    if (rec.fields[0].type !== 'Time' || rec.fields[0].name !== 'time') throw new Refusal(400, 'the first field must be a Time named time');
-    for (const f of rec.fields) {
-      if (!FIELD_TYPES.has(f.type) || !f.name) throw new Refusal(400, `field ${f.name}: type ${f.type} is not supported`);
-    }
-    const [d] = this.store.addDatastream(s.id, out, body.name ?? out, rec as DataRecord, c.account.user);
-    return this.created(c, `/datastreams/${d.id}`);
-  }
-
-  private observations(c: Ctx, d: DatastreamRec): Reply {
-    this.readable(c, d.system);
-    const of = this.fmt(c.q.get('f'), JSON_TYPE, OBS_FORMATS);
-    const limit = intParam(c, 'limit', DEFAULT_LIMIT);
-    const offset = intParam(c, 'offset', 0);
-    if (limit < 1 || offset < 0) throw new Refusal(400, 'limit must be at least 1 and offset zero or more');
-    const lim = Math.min(limit, MAX_LIMIT); // a limit over the maximum is served, not refused (§9.1)
-    const phen = c.q.get('phenomenonTime');
-    const resultTime = c.q.get('resultTime');
-    const latest = resultTime === 'latest';
-    let [t0, t1] = phen ? interval(phen) : [-Infinity, Infinity];
-    if (resultTime && !latest) {
-      const [r0, r1] = interval(resultTime);
-      t0 = Math.max(t0, r0);
-      t1 = Math.min(t1, r1);
-    }
-    const rec = this.srv().visible(d);
-    const names = rec.fields.map((f) => f.name).filter((n) => n !== 'time');
-    const ser = d.series;
-    let idx: number[];
-    if (latest) {
-      const i = ser.latest();
-      idx = i === null ? [] : [i];
-    } else {
-      const [i0, i1] = ser.range(t0, t1);
-      idx = [];
-      for (let i = i0 + offset; i < Math.min(i1, i0 + offset + lim); i++) idx.push(i);
-    }
-    const cols: Cols = ser.take(idx, names);
-    return this.obsResponse(c, d, rec, cols, of, lim, offset);
-  }
-
-  private obsResponse(c: Ctx, d: DatastreamRec, rec: DataRecord, cols: Cols, of: string, lim: number, offset: number): Reply {
-    const fields = rec.fields.filter((f) => f.name !== 'time' && f.name in cols);
-    const times = Array.from(cols.t, (x) => iso(x));
-    const columns: [string, unknown[]][] = fields.map((f) => [f.name, column(f, cols[f.name] as ArrayLike<unknown>)]);
-    if (of === SWE_JSON) { // an array of records, time first; no next link (§9.1)
-      const keys = columns.map(([n]) => ',' + dumps(n, true) + ':');
-      const seen = new Map<string, string>();
-      const enc = (x: unknown): string => {
-        if (x === null || x === undefined) return 'null';
-        if (x instanceof PyFloat) return pyFloat(x.v);
-        if (typeof x === 'string') {
-          let t = seen.get(x);
-          if (t === undefined) seen.set(x, (t = dumps(x, true)));
-          return t;
-        }
-        return dumps(x, true);
-      };
-      const parts: string[] = new Array(times.length);
-      for (let i = 0; i < times.length; i++) {
-        let row = '{"time":"' + times[i] + '"';
-        for (let k = 0; k < columns.length; k++) row += keys[k] + enc(columns[k][1][i]);
-        parts[i] = row + '}';
+  private need(body: unknown, names: string[], entity: string): asserts body is Record<string, unknown> {
+    for (const n of names) {
+      if (!isObj(body) || body[n] === undefined || body[n] === null || body[n] === '') {
+        throw new Refusal(400, `Could not parse json. Missing required property '${entity}/${n}'`);
       }
-      return { status: 200, headers: [['content-type', SWE_JSON]], body: '[' + parts.join(',') + ']' };
     }
-    const items = times.map((tt, i) => {
-      const result: Record<string, unknown> = {};
-      for (const [n, col] of columns) result[n] = col[i];
-      return { id: `${d.id}-${offset + i}`, 'datastream@id': d.id, phenomenonTime: tt, resultTime: tt, result };
-    });
-    const path = `/datastreams/${d.id}/observations`;
-    const links: { href: string; rel: string }[] = [{ href: `${c.base}${path}`, rel: 'self' }];
-    if (times.length === lim) {
-      const q = new Map(c.q);
-      q.set('limit', String(lim));
-      q.set('offset', String(offset + lim));
-      links.push({ href: `${c.base}${path}?` + [...q].map(([k, v]) => `${k}=${v}`).join('&'), rel: 'next' });
-    }
-    return json({ items, links });
   }
 
-  private postObservation(c: Ctx, d: DatastreamRec): Reply {
-    this.readable(c, d.system);
-    this.writable(c, d.system);
-    const body = this.jsonBody(c);
-    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Refusal(400, 'one observation per request: the body must be one JSON object');
-    let t: unknown;
-    let values: Record<string, unknown>;
-    if (body.result && typeof body.result === 'object') {
-      t = body.phenomenonTime;
-      values = body.result;
-    } else {
-      t = body.time;
-      values = Object.fromEntries(Object.entries(body).filter(([k]) => k !== 'time'));
+  private jsonBody(c: Ctx): unknown {
+    const text = new TextDecoder().decode(c.body);
+    if (!text.trim()) return null;
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Refusal(400, 'Could not parse json.');
     }
-    if (typeof t !== 'string') throw new Refusal(400, 'an observation needs its time (ISO 8601, UTC)');
+  }
+
+  private created(c: Ctx, kind: string, id: number): Reply {
+    return { status: 201, headers: [['location', this.selfLink(c, kind, id)]], body: '' };
+  }
+
+  // --- GET ------------------------------------------------------------------------------------------------
+  private get(c: Ctx, segs: [string, number | null][]): Record<string, unknown> {
+    const o = this.options(c);
+    const [name, key] = segs[0];
+    if (segs.length > 2) throw new Refusal(404, 'Path is not valid: the stand-in serves at most one navigation step');
+    const navTo = segs.length === 2 ? segs[1][0] : null;
+    if (segs.length === 2 && segs[1][1] !== null) throw new Refusal(404, 'Path is not valid');
+    const ac = c.access;
+    const st = this.store;
+    const invalid = (): never => {
+      throw new Refusal(404, 'Path is not valid');
+    };
+    if (name === 'Things') {
+      if (key === null) {
+        if (navTo) invalid();
+        return this.collection(c, [...st.systems.values()].filter((s) => ac.reads(s)).map((s) => this.thingJson(c, s, o.expand)), o);
+      }
+      const s = this.thing(c, key);
+      if (navTo === null) return this.thingJson(c, s, o.expand);
+      if (navTo === 'Datastreams') return this.collection(c, this.streamsOf(s.id, 'ds').map((d) => this.dsJson(c, d, o.expand)), o);
+      if (navTo === 'MultiDatastreams') return this.collection(c, this.streamsOf(s.id, 'md').map((d) => this.dsJson(c, d, o.expand)), o);
+      if (navTo === 'TaskingCapabilities') return this.collection(c, this.capsOf(s.id).map((x) => this.tcJson(c, x, o.expand)), o);
+      if (navTo === 'Projects') return this.collection(c, this.projectsOf(c, s).map((p) => this.projectJson(c, p)), o);
+      if (navTo === 'Locations' || navTo === 'HistoricalLocations') return this.collection(c, [], o);
+      return invalid();
+    }
+    if (name === 'Datastreams' || name === 'MultiDatastreams') {
+      const kind = name === 'MultiDatastreams' ? 'md' : 'ds';
+      if (key === null) {
+        if (navTo) invalid();
+        return this.collection(c, [...st.datastreams.values()].filter((d) => d.kind === kind && this.srv().served(d)
+          && ac.reads(st.systems.get(d.system))).map((d) => this.dsJson(c, d, o.expand)), o);
+      }
+      const d = this.stream(c, kind, key);
+      if (navTo === null) return this.dsJson(c, d, o.expand);
+      if (navTo === 'Observations') return this.observations(c, d, o);
+      if (navTo === 'Thing') return this.thingJson(c, st.systems.get(d.system)!, o.expand);
+      if (navTo === 'ObservedProperties' || navTo === 'ObservedProperty') {
+        const ops = this.srv().visible(d).fields.filter((f) => f.name !== 'time').map(opJson);
+        return navTo === 'ObservedProperties' ? this.collection(c, ops, o) : ops[0];
+      }
+      return invalid();
+    }
+    if (name === 'TaskingCapabilities') {
+      if (key === null) {
+        if (navTo) invalid();
+        return this.collection(c, [...st.controlstreams.values()].filter((x) => ac.reads(st.systems.get(x.system)))
+          .map((x) => this.tcJson(c, x, o.expand)), o);
+      }
+      const x = this.cap(c, key);
+      if (navTo === null) return this.tcJson(c, x, o.expand);
+      if (navTo === 'Tasks') return this.collection(c, [...st.commands.values()].filter((k) => k['controlstream@id'] === x.id).map((k) => this.taskJson(c, k)), o);
+      if (navTo === 'Thing') return this.thingJson(c, st.systems.get(x.system)!, o.expand);
+      return invalid();
+    }
+    if (name === 'Tasks') {
+      if (key === null) {
+        if (navTo) invalid();
+        return this.collection(c, [...st.commands.values()].filter((k) => ac.reads(st.systems.get(st.controlstreams.get(k['controlstream@id'])?.system ?? -1)))
+          .map((k) => this.taskJson(c, k)), o);
+      }
+      const k = this.task(c, key);
+      if (navTo === null) return this.taskJson(c, k);
+      if (navTo === 'TaskingCapability') return this.tcJson(c, st.controlstreams.get(k['controlstream@id'])!);
+      return invalid();
+    }
+    if (name === 'Projects') {
+      const ps = [...st.projects.values()].filter((p) => ac.readsProject(p));
+      if (key === null) return this.collection(c, ps.map((p) => this.projectJson(c, p)), o);
+      const p = ps.find((x) => x.id === key);
+      if (!p) throw new Refusal(404, 'Not Found');
+      if (navTo === null) return this.projectJson(c, p);
+      if (navTo === 'Things') return this.collection(c, [...st.systems.values()].filter((s) => s.projects.includes(p.id) && ac.reads(s)).map((s) => this.thingJson(c, s)), o);
+      return invalid();
+    }
+    if (name === 'FeaturesOfInterest') {
+      const fs = [...st.features.values()].filter((f) => ac.globalRoles.has('read') || f.projects.some((p) => {
+        const pr = st.projects.get(p);
+        return !!pr && ac.readsProject(pr);
+      }));
+      if (key === null) return this.collection(c, fs.map((f) => this.featureJson(c, f)), o);
+      const f = fs.find((x) => x.id === key);
+      if (!f) throw new Refusal(404, 'Not Found');
+      return this.featureJson(c, f);
+    }
+    if (ENTITY_SETS.includes(name)) {
+      if (key === null) return this.collection(c, [], o); // served, and empty: this system keeps nothing there itself
+      throw new Refusal(404, 'Not Found');
+    }
+    throw new Refusal(404, `Path is not valid: ${name}`);
+  }
+
+  /** The indices of a stream's observations that a query asks for, in order (api.obs_query). */
+  private obsQuery(d: DatastreamRec, o: Opts): number[] {
+    const ser = d.series;
+    let t0 = -Infinity;
+    let t1 = Infinity;
+    let loOpen = false;
+    let hiOpen = false;
+    const keeps: ((i: number) => boolean)[] = [];
+    for (const [path, op, v] of o.filter) {
+      if (path === 'phenomenonTime' || path === 'resultTime') {
+        if (!isTime(v) || op === 'ne') throw new Refusal(400, `$filter on ${path}: compare it with an ISO 8601 time; ${FILTER_HELP}`);
+        const tv = parseIso(v.time);
+        if (op === 'ge' || op === 'gt') {
+          if (tv > t0 || (tv === t0 && op === 'gt')) [t0, loOpen] = [tv, op === 'gt'];
+        } else if (op === 'le' || op === 'lt') {
+          if (tv < t1 || (tv === t1 && op === 'lt')) [t1, hiOpen] = [tv, op === 'lt'];
+        } else {
+          t0 = t1 = tv;
+        }
+      } else if (path.startsWith('result/') && d.kind === 'ds' && (op === 'eq' || op === 'ne')) {
+        const col = path.slice('result/'.length);
+        const vals = ser.cols.get(col);
+        const ty = ser.types.get(col);
+        if (!vals) {
+          keeps.push(() => op === 'ne');
+          continue;
+        }
+        const numeric = ty === 'Quantity' || ty === 'Count' || ty === 'Boolean';
+        const want = numeric && v !== null && typeof v !== 'object' ? Number(v) : v;
+        keeps.push((i) => (vals[i] === want) === (op === 'eq'));
+      } else {
+        throw new Refusal(400, `$filter on Observations: ${path} ${op} is not offered; the stand-in offers phenomenonTime and resultTime comparisons and result/<member> eq on a Datastream's JSON result`);
+      }
+    }
+    const [i0, i1] = ser.range(t0, t1);
+    let idx: number[] = [];
+    for (let i = i0; i < i1; i++) {
+      const t = ser.t[i];
+      if ((loOpen && !(t > t0)) || (hiOpen && !(t < t1))) continue;
+      if (keeps.every((k) => k(i))) idx.push(i);
+    }
+    if (o.orderby) {
+      const m = /^(phenomenonTime|resultTime|id|@iot\.id)(?:\s+(asc|desc))?$/.exec(o.orderby);
+      if (!m) throw new Refusal(400, `$orderby '${o.orderby}' is not offered on Observations; phenomenonTime, resultTime or id`);
+      if (m[1] === 'id' || m[1] === '@iot.id') idx = [...idx].sort((a, b) => ser.seq[a] - ser.seq[b]);
+      if (m[2] === 'desc') idx.reverse();
+    }
+    return idx;
+  }
+
+  private observations(c: Ctx, d: DatastreamRec, o: Opts): Record<string, unknown> {
+    const all = this.obsQuery(d, o);
+    const total = all.length;
+    const idx = all.slice(o.skip, o.skip + o.top);
+    const rec = this.srv().visible(d);
+    const fields = rec.fields.filter((f) => f.name !== 'time');
+    const names = fields.map((f) => f.name);
+    const cols: Cols = d.series.take(idx, names);
+    const times = Array.from(cols.t, (t) => iso(t));
+    const ids = idx.map((i) => d.series.seq[i]);
+    const values = fields.filter((f) => f.name in cols).map((f) => [f.name, column(f, cols[f.name] as ArrayLike<unknown>)] as const);
+    const results: unknown[] = ids.map((_, r) => {
+      if (d.kind === 'md') return values.map(([, v]) => v[r]);
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of values) if (v[r] !== null && v[r] !== undefined) out[k] = v[r];
+      return out;
+    });
+    const kind = d.kind === 'md' ? 'MultiDatastreams' : 'Datastreams';
+    const nl = this.nextLink(c, o, total > o.skip + o.top);
+    const out: Record<string, unknown> = {};
+    if (o.count) out['@iot.count'] = total;
+    if (nl) out['@iot.nextLink'] = nl;
+    if (o.dataArray) {
+      const comps = o.select.length ? o.select : ['id', 'phenomenonTime', 'result'];
+      const bad = comps.filter((x) => !['id', '@iot.id', 'phenomenonTime', 'resultTime', 'result'].includes(x));
+      if (bad.length) throw new Refusal(400, `$select ${bad[0]} is not offered with dataArray`);
+      const src: Record<string, unknown[]> = { id: ids, '@iot.id': ids, phenomenonTime: times, resultTime: times, result: results };
+      const arr = ids.map((_, r) => comps.map((x) => src[x][r]));
+      const block: Record<string, unknown> = { [`${kind.slice(0, -1)}@iot.navigationLink`]: this.selfLink(c, kind, d.id), components: comps };
+      if (o.count) block['dataArray@iot.count'] = arr.length;
+      block.dataArray = arr;
+      out.value = arr.length ? [block] : [];
+      return out;
+    }
+    out.value = ids.map((id, r) => ({ '@iot.selfLink': this.selfLink(c, 'Observations', id), '@iot.id': id,
+      phenomenonTime: times[r], resultTime: times[r], result: results[r] }));
+    return out;
+  }
+
+  // --- POST ----------------------------------------------------------------------------------------------
+  private async post(c: Ctx, segs: [string, number | null][]): Promise<Reply> {
+    const body = this.jsonBody(c);
+    const [name, key] = segs[0];
+    if (segs.length === 1 && key === null) {
+      if (name === 'Things') return this.createThing(c, body);
+      if (name === 'Datastreams') return this.createStream(c, 'ds', body, null);
+      if (name === 'MultiDatastreams') return this.createStream(c, 'md', body, null);
+      if (name === 'TaskingCapabilities') return this.createCap(c, body, null);
+      if (name === 'Tasks') return this.createTask(c, body, null);
+      if (name === 'CreateObservations') return this.createObservations(c, body);
+      if (name === 'Observations') {
+        const d = isObj(body) && 'MultiDatastream' in body ? this.streamAny(c, 'md', this.refId(body, 'MultiDatastream')!)
+          : this.streamAny(c, 'ds', this.refId(body, 'Datastream')!);
+        return this.created(c, 'Observations', this.observe(c, d, body));
+      }
+      throw new Refusal(ENTITY_SETS.includes(name) ? 405 : 404, `the stand-in does not create ${name}: clients create them inline`);
+    }
+    if (segs.length === 2 && key !== null && segs[1][1] === null) {
+      const to = segs[1][0];
+      if (name === 'Things' && (to === 'Datastreams' || to === 'MultiDatastreams')) return this.createStream(c, to === 'MultiDatastreams' ? 'md' : 'ds', body, key);
+      if (name === 'Things' && to === 'TaskingCapabilities') return this.createCap(c, body, key);
+      if ((name === 'Datastreams' || name === 'MultiDatastreams') && to === 'Observations') {
+        const d = this.streamAny(c, name === 'MultiDatastreams' ? 'md' : 'ds', key);
+        return this.created(c, 'Observations', this.observe(c, d, body));
+      }
+      if (name === 'TaskingCapabilities' && to === 'Tasks') return this.createTask(c, body, key);
+    }
+    throw new Refusal(405, 'POST is not allowed here');
+  }
+
+  private createThing(c: Ctx, body: unknown): Reply {
+    this.need(body, ['name', 'description'], 'Thing');
+    const props = isObj(body.properties) ? body.properties : {};
+    const uid = props.uid;
+    if (typeof uid !== 'string' || !uid.startsWith(URN)) throw new Refusal(400, 'a Thing here carries properties/uid, a urn:x-barge: unique id (§6)');
+    const pids: number[] = [];
+    for (const p of (Array.isArray(body.Projects) ? body.Projects : [])) {
+      if (!isObj(p) || typeof p['@iot.id'] !== 'number' || !this.store.projects.has(p['@iot.id'])) {
+        throw new Refusal(400, 'Projects: references {"@iot.id": n} to existing Projects');
+      }
+      pids.push(p['@iot.id']);
+    }
+    // FROST's Projects rule: a new Thing names its Projects, and the account creates in each of them.
+    if (!pids.length || !pids.every((p) => c.access.roles(p).has('create'))) throw new Refusal(403, 'this account may not create a Thing in these Projects');
+    const parent = props.parent;
+    if (parent !== undefined && parent !== null && typeof parent !== 'string') throw new Refusal(400, "properties/parent is the parent's uid");
+    const extra = Object.fromEntries(Object.entries(props).filter(([k]) => !['uid', 'parent', 'definition', 'assetType'].includes(k)));
+    const s = this.store.createSystem(uid, String(body.name), String(body.description), (props.definition as string) || SOSA + 'System',
+      (props.assetType as string) || 'Process', (parent as string | undefined) ?? null, c.account.user, pids, extra);
+    return this.created(c, 'Things', s.id);
+  }
+
+  /** The record a MultiDatastream carries: properties/fields, checked against its ObservedProperties, types and units. */
+  private fieldsOfMd(body: Record<string, unknown>): Component[] {
+    const ops = body.ObservedProperties;
+    const types = body.multiObservationDataTypes;
+    const uoms = body.unitOfMeasurements;
+    if (!Array.isArray(ops) || !Array.isArray(types) || !Array.isArray(uoms) || !ops.length) {
+      throw new Refusal(400, 'a MultiDatastream needs ObservedProperties, multiObservationDataTypes and unitOfMeasurements');
+    }
+    if (!(ops.length === types.length && types.length === uoms.length)) {
+      throw new Refusal(400, `Size of list of unitOfMeasurements (${uoms.length}) is not equal to size of multiObservationDataTypes (${types.length})`);
+    }
+    const props = isObj(body.properties) ? body.properties : {};
+    let fields = props.fields as Component[] | undefined;
+    if (fields === undefined) {
+      fields = ops.map((op, i) => ({ type: TYPE_OF[types[i] as string] ?? 'Text', name: (isObj(op) && op.name as string) || `field${i}`,
+        definition: (isObj(op) && op.definition as string) || '' }));
+    }
+    if (!Array.isArray(fields) || fields.length !== types.length) throw new Refusal(400, 'properties/fields names one SWE Common field per ObservedProperty');
+    fields.forEach((f, i) => {
+      if (!isObj(f) || !FIELD_TYPES.has(f.type as string) || !f.name) throw new Refusal(400, `properties/fields: ${JSON.stringify(f)} is not a SWE Common field of a supported type`);
+      if (OBS_TYPE[f.type] !== types[i]) throw new Refusal(400, `field ${f.name}: its type ${f.type} is not ${String(types[i]).split('/').pop()}`);
+    });
+    return fields;
+  }
+
+  /** FROST's Projects rule for a new Sensor or Actuator (made inline): it names Projects the account creates in. */
+  private procedureProjects(c: Ctx, ent: unknown, entity: string): void {
+    if (!isObj(ent) || '@iot.id' in ent) return;
+    const pids = (Array.isArray(ent.Projects) ? ent.Projects : []).filter(isObj).map((p) => p['@iot.id']);
+    if (!pids.length || !pids.every((p) => typeof p === 'number' && this.store.projects.has(p) && c.access.roles(p).has('create'))) {
+      throw new Refusal(403, `a new ${entity} names Projects this account creates in`);
+    }
+  }
+
+  private createStream(c: Ctx, kind: 'ds' | 'md', body: unknown, thingId: number | null): Reply {
+    const entity = kind === 'md' ? 'MultiDatastream' : 'Datastream';
+    this.need(body, ['name', 'description', 'observationType'], entity);
+    const s = this.thing(c, thingId ?? this.refId(body, 'Thing')!);
+    if (body.Sensor === undefined || body.Sensor === null) throw new Refusal(400, `Could not parse json. Missing required property '${entity}/Sensor'`);
+    const props = isObj(body.properties) ? body.properties : {};
+    const out = props.outputName;
+    if (typeof out !== 'string' || !out) throw new Refusal(400, 'properties/outputName names the stream here (§6)');
+    let fields: Component[];
+    if (kind === 'md') {
+      if (body.observationType !== COMPLEX) throw new Refusal(400, "a MultiDatastream's observationType is OM_ComplexObservation");
+      fields = this.fieldsOfMd(body);
+    } else {
+      if (body.ObservedProperty == null || body.unitOfMeasurement == null) throw new Refusal(400, 'a Datastream needs an ObservedProperty and a unitOfMeasurement');
+      const rs = props.resultSchema;
+      if (!isObj(rs) || !Array.isArray(rs.fields) || !rs.fields.length) {
+        throw new Refusal(400, 'a Datastream here carries properties/resultSchema, the SWE Common DataRecord of its JSON result (docs/sta-subset.md)');
+      }
+      fields = rs.fields as Component[];
+      for (const f of fields) {
+        if (!isObj(f) || !FIELD_TYPES.has(f.type as string) || !f.name) throw new Refusal(400, `properties/resultSchema: ${JSON.stringify(f)} is not a supported SWE Common field`);
+      }
+    }
+    if (!c.access.createsUnder(s)) throw new Refusal(403, 'this account may not create under this Thing');
+    this.procedureProjects(c, body.Sensor, 'Sensor');
+    const rec: DataRecord = { type: 'DataRecord', name: 'record', label: String(body.name), fields: [
+      { type: 'Time', name: 'time', label: 'Phenomenon time', definition: 'http://www.opengis.net/def/property/OGC/0/SamplingTime' }, ...fields] };
+    const d = this.store.createDatastream(s.id, out, String(body.name), rec, c.account.user, kind, String(body.description));
+    return this.created(c, kind === 'md' ? 'MultiDatastreams' : 'Datastreams', d.id);
+  }
+
+  private createCap(c: Ctx, body: unknown, thingId: number | null): Reply {
+    this.need(body, ['name', 'description', 'taskingParameters'], 'TaskingCapability');
+    const s = this.thing(c, thingId ?? this.refId(body, 'Thing')!);
+    if (body.Actuator === undefined || body.Actuator === null) throw new Refusal(400, "Could not parse json. Missing required property 'TaskingCapability/Actuator'");
+    const tp = body.taskingParameters;
+    if (!isObj(tp) || !Array.isArray(tp.fields)) throw new Refusal(400, 'taskingParameters is a SWE Common DataRecord');
+    const props = isObj(body.properties) ? body.properties : {};
+    const name = props.inputName;
+    if (typeof name !== 'string' || !name) throw new Refusal(400, 'properties/inputName names the capability here (§6)');
+    if (!c.access.createsUnder(s)) throw new Refusal(403, 'this account may not create under this Thing');
+    this.procedureProjects(c, body.Actuator, 'Actuator');
+    const x = this.store.createControlstream(s.id, name, String(body.name), tp as unknown as DataRecord, c.account.user, String(body.description));
+    return this.created(c, 'TaskingCapabilities', x.id);
+  }
+
+  private createTask(c: Ctx, body: unknown, capId: number | null): Reply {
+    const x = this.cap(c, capId ?? this.refId(body, 'TaskingCapability')!);
+    const params = isObj(body) ? body.taskingParameters : undefined;
+    if (!isObj(params)) throw new Refusal(400, "Could not parse json. Missing required property 'Task/taskingParameters'");
+    const thing = this.store.systems.get(x.system)!;
+    if (!c.access.tasks(thing)) throw new Refusal(403, 'this account may not task this capability');
+    const k: CommandRec = { id: this.store.ids.next('task'), 'controlstream@id': x.id,
+      creationTime: new Date(Math.round(this.rt.real() * 1000)).toISOString(), parameters: params, sender: c.account.user };
+    this.store.commands.set(k.id, k);
+    const msg = this.taskJson(c, k);
+    this.rt.publish(`v1.1/TaskingCapabilities(${x.id})/Tasks`, msg, thing, k);
+    this.rt.publish('v1.1/Tasks', msg, thing);
+    return this.created(c, 'Tasks', k.id);
+  }
+
+  // --- observations --------------------------------------------------------------------------------------
+  private decodeResult(d: DatastreamRec, result: unknown): Record<string, unknown> {
+    const types = d.schema.fields.filter((f) => f.name !== 'time').map((f) => [f.name, f.type] as const);
+    const ty = new Map(types);
+    if (d.kind === 'md') {
+      const served = this.srv().visible(d).fields.filter((f) => f.name !== 'time').map((f) => f.name);
+      if (!Array.isArray(result)) throw new Refusal(400, "a MultiDatastream's result is an array, one value per ObservedProperty");
+      const names = types.map(([n]) => n);
+      // A stream with outputs switched off takes its full record (FR-52); or the record as served.
+      const order = result.length === names.length ? names : result.length === served.length ? served : null;
+      if (!order) throw new Refusal(400, `the result has ${result.length} values; the MultiDatastream has ${names.length}`);
+      return Object.fromEntries(order.map((n, i) => [n, decode(n, ty.get(n)!, result[i])]));
+    }
+    if (!isObj(result)) throw new Refusal(400, "this Datastream's result is a JSON object (its properties/resultSchema)");
+    const row: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(result)) {
+      if (!ty.has(k)) throw new Refusal(400, `result member ${k} is not in the Datastream's properties/resultSchema`);
+      row[k] = decode(k, ty.get(k)!, v);
+    }
+    return row;
+  }
+
+  private observe(c: Ctx, d: DatastreamRec, body: unknown): number {
+    if (!isObj(body)) throw new Refusal(400, 'Could not parse json: an Observation is one JSON object');
+    const thing = this.store.systems.get(d.system)!;
+    if (!c.access.createsUnder(thing)) throw new Refusal(403, 'this account may not create observations here');
+    const t = body.phenomenonTime;
+    if (typeof t !== 'string') throw new Refusal(400, "Could not parse json. Missing required property 'Observation/phenomenonTime'");
+    const fid = this.refId(body, 'FeatureOfInterest', false);
+    if (fid === null || !this.store.features.has(fid)) {
+      throw new Refusal(400, 'an Observation needs its FeatureOfInterest ({"@iot.id": n}): the Thing has no Location to make one from');
+    }
     let tt: number;
     try {
-      tt = parseIso(t);
+      tt = parseIso(t.split('/')[0]);
     } catch (e) {
-      throw new Refusal(400, `time: ${(e as Error).message}`);
+      throw new Refusal(400, `phenomenonTime: ${(e as Error).message}`);
     }
-    const types = new Map(d.schema.fields.filter((f) => f.name !== 'time').map((f) => [f.name, f.type]));
-    const row: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(values)) {
-      const ty = types.get(k);
-      if (!ty) throw new Refusal(400, `field ${k} is not in the datastream's schema`);
-      row[k] = decode(k, ty, v);
+    if (!('result' in body)) throw new Refusal(400, "Could not parse json. Missing required property 'Observation/result'");
+    const oid = this.store.appendRow(d, tt, this.decodeResult(d, body.result));
+    if (this.rt.hub.subscribers.length !== undefined) { // published on MQTT, as FROST publishes every new observation
+      const kind = d.kind === 'md' ? 'MultiDatastreams' : 'Datastreams';
+      const obs = { '@iot.selfLink': this.selfLink(c, 'Observations', oid), '@iot.id': oid, phenomenonTime: iso(tt),
+        resultTime: iso(tt), result: body.result };
+      this.rt.publish(`v1.1/${kind}(${d.id})/Observations`, obs, thing);
+      this.rt.publish('v1.1/Observations', obs, thing);
     }
-    this.store.appendRow(d, tt, row);
-    return empty(201, [['location', c.base + `/datastreams/${d.id}/observations`]]);
+    return oid;
   }
 
-  // --- control streams and commands ---------------------------------------------------------------
-  private csJson(c: Ctx, cs: ControlstreamRec) {
-    return {
-      id: cs.id, name: cs.name, inputName: cs.inputName, 'system@id': cs.system, 'system@link': { href: c.base + `/systems/${cs.system}` },
-      live: this.rt.hub.subscribers(cs.id).length > 0, async: true, formats: [JSON_TYPE],
-      links: [this.link(c, `/controlstreams/${cs.id}`, 'self'), this.link(c, `/controlstreams/${cs.id}/schema`, 'schema'),
-        this.link(c, `/controlstreams/${cs.id}/commands`, 'commands')],
-    };
-  }
-
-  private csList(c: Ctx, list: ControlstreamRec[], path: string): Reply {
-    return json(this.page(c, list.filter((x) => !x.replaced).map((x) => this.csJson(c, x)), path));
-  }
-
-  private createControlstream(c: Ctx, s: SystemRec): Reply {
-    this.readable(c, s.id);
-    this.writable(c, s.id);
-    const body = this.jsonBody(c);
-    const rec = body?.schema?.parametersSchema;
-    const name = body?.inputName;
-    if (!rec || typeof rec !== 'object' || !Array.isArray(rec.fields) || typeof name !== 'string' || !name) {
-      throw new Refusal(400, 'a control stream needs an inputName and a SWE Common DataRecord of parameters');
+  /** FROST's CreateObservations: many observations in one POST, a dataArray per (Multi)Datastream; 201 with one
+   * selfLink (or "error") per row. */
+  private createObservations(c: Ctx, body: unknown): Reply {
+    if (!Array.isArray(body)) throw new Refusal(400, 'CreateObservations takes a JSON array of dataArray blocks');
+    const out: string[] = [];
+    for (const block of body) {
+      if (!isObj(block)) throw new Refusal(400, 'a dataArray block is a JSON object');
+      const d = 'MultiDatastream' in block ? this.streamAny(c, 'md', this.refId(block, 'MultiDatastream')!)
+        : this.streamAny(c, 'ds', this.refId(block, 'Datastream')!);
+      const comps = block.components;
+      const rows = block.dataArray;
+      if (!Array.isArray(comps) || !Array.isArray(rows)) throw new Refusal(400, 'a dataArray block has components and dataArray');
+      for (const r of rows) {
+        if (!Array.isArray(r) || r.length !== comps.length) {
+          out.push('error');
+          continue;
+        }
+        const ob: Record<string, unknown> = Object.fromEntries(comps.map((k, i) => [k as string, r[i]]));
+        if ('FeatureOfInterest/id' in ob) {
+          ob.FeatureOfInterest = { '@iot.id': ob['FeatureOfInterest/id'] };
+          delete ob['FeatureOfInterest/id'];
+        }
+        try {
+          out.push(this.selfLink(c, 'Observations', this.observe(c, d, ob)));
+        } catch (e) {
+          if (e instanceof Refusal && e.status !== 403) out.push('error');
+          else throw e;
+        }
+      }
     }
-    const bad = badCodes(rec);
-    if (bad.length) throw new Refusal(400, `Invalid UCUM code '${bad[0]}'`);
-    const [cs] = this.store.addControlstream(s.id, name, body.name ?? name, rec as DataRecord, c.account.user);
-    return this.created(c, `/controlstreams/${cs.id}`);
+    return json(out, 201);
   }
 
-  private commandJson(c: Ctx, cmd: CommandRec) {
-    return {
-      id: cmd.id, 'controlstream@id': cmd['controlstream@id'], issueTime: cmd.issueTime, parameters: cmd.parameters, sender: cmd.sender,
-      currentStatus: cmd.status.length ? cmd.status[cmd.status.length - 1].statusCode : 'PENDING',
-      links: [this.link(c, `/commands/${cmd.id}/status`, 'status')],
-    };
-  }
-
-  private async postCommand(c: Ctx, cs: ControlstreamRec): Promise<Reply> {
-    this.readable(c, cs.system); // every user may command what it may read (§9.3)
-    const body = this.jsonBody(c);
-    const params = body?.parameters;
-    if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Refusal(400, 'a command needs a parameters object');
-    const names = cs.schema.fields.map((f) => f.name);
-    const missing = names.filter((n) => !(n in params));
-    const unknown = Object.keys(params).filter((k) => !names.includes(k));
-    if (missing.length || unknown.length) { // every parameter, on every command; bounds are the receiver's
-      throw new Refusal(400, `a command carries every parameter: missing ${JSON.stringify(missing)}, unknown ${JSON.stringify(unknown)}`);
+  // --- MQTT over HTTP (§9.2) ------------------------------------------------------------------------------
+  private mqtt(c: Ctx): Reply {
+    const topic = c.q.get('topic') ?? '';
+    if (!MQTT_TOPIC.test(topic)) {
+      throw new Refusal(400, 'topic: v1.1/TaskingCapabilities(<id>)/Tasks, v1.1/(Multi)Datastreams(<id>)/Observations, v1.1/Tasks or v1.1/Observations');
     }
-    const id = this.store.ids.next('command');
-    const issueTime = new Date(Math.round(this.rt.real() * 1000)).toISOString();
-    const cmd: CommandRec = { id, 'controlstream@id': cs.id, issueTime, parameters: params, sender: c.account.user, status: [] };
-    if (!this.rt.hub.subscribers(cs.id).length) {
-      await this.rt.sleep(this.rt.holdS); // dropped: nobody listens (§9.1)
-      return { status: 202, headers: [['content-type', 'text/plain; charset=utf-8']], body: 'Accepted, but the request timed out: no receiver is subscribed' };
-    }
-    this.store.commands.set(id, cmd);
-    this.rt.push(cs, { id, parameters: params, issueTime, sender: c.account.user });
-    await this.rt.sleep(this.rt.holdS); // the sender never waits on this answer (FR-27, AT-39)
-    // OpenSensorHub stores the sender's PENDING as it answers, often after the receiver's COMPLETED (D-199).
-    this.rt.commandStatus(id, 'PENDING');
-    return json({ ...this.commandJson(c, cmd), currentStatus: 'PENDING' }, 200, [['location', c.base + `/commands/${id}`]]);
-  }
-
-  private commands(c: Ctx, cs: ControlstreamRec): Reply {
-    this.readable(c, cs.system);
-    const sub = c.q.get('subscribe');
-    if (sub !== undefined && !['', '0', 'false'].includes(sub)) {
-      if (!c.internal) throw new Refusal(403, `subscribe on the internal endpoint (${INTERNAL}), as a service account`); // D-223
-      const stream = new PushStream();
-      const s = this.rt.hub.subscribe(new Subscription(cs.id, c.account, c.model, stream)); // registered before the answer
-      stream.onCancel = () => this.rt.hub.unsubscribe(s);
-      return { status: 200, headers: [['content-type', NDJSON], ['cache-control', 'no-store']], body: '', stream };
-    }
-    return json(this.page(c, [...this.store.commands.values()].filter((x) => x['controlstream@id'] === cs.id).map((x) => this.commandJson(c, x)),
-      `/controlstreams/${cs.id}/commands`));
-  }
-
-  private postStatus(c: Ctx, cs: ControlstreamRec): Reply {
-    this.readable(c, cs.system);
-    this.writable(c, cs.system);
-    const body = this.jsonBody(c);
-    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Refusal(400, 'a status report is a JSON object');
-    const cmd = this.store.commands.get(body['command@id']);
-    if (!cmd || cmd['controlstream@id'] !== cs.id) throw new Refusal(400, `command ${body['command@id']} is not one of this control stream's`);
-    if (!COMMAND_STATUSES.includes(body.statusCode)) throw new Refusal(400, `statusCode must be one of ${COMMAND_STATUSES.join(', ')}`);
-    this.rt.commandStatus(cmd.id, body.statusCode, body.message ? String(body.message) : '');
-    return empty(201, [['location', c.base + `/commands/${cmd.id}/status`]]);
-  }
-
-  private statusList(c: Ctx, cs: ControlstreamRec): Reply {
-    this.readable(c, cs.system);
-    return json(this.page(c, [...(this.store.statusReports.get(cs.id) ?? [])], `/controlstreams/${cs.id}/status`));
+    const stream = new PushStream();
+    const s = this.rt.hub.subscribe(new Subscription(topic, c.account, c.model, stream)); // registered before the answer
+    stream.onCancel = () => this.rt.hub.unsubscribe(s);
+    return { status: 200, headers: [['content-type', NDJSON], ['cache-control', 'no-store']], body: '', stream };
   }
 
   /**
-   * The demonstrator's referee (scaffolding, FR-37). The stand-in has none: the manifest (the ground
-   * truth) is written by the Python world generator and is not part of the pre-calculated history,
-   * so every score is null (FR-06e).
+   * The demonstrator's referee (scaffolding, FR-37). The stand-in has none: the manifest (the ground truth) is written
+   * by the Python world generator, so every score is null (FR-06e).
    */
   private referee(c: Ctx, kind: string): Reply {
     this.jsonBody(c);
@@ -815,4 +1110,8 @@ export class Api {
     if (kind === 'clusters') return json({ ari_air_mass: null, ari_reach_kind: null, scored_by: 'stand-in: not scored' });
     throw new Refusal(404, `the referee scores changes and clusters, not ${kind}`);
   }
+}
+
+function opJson(f: Component): Record<string, unknown> {
+  return { name: f.name, definition: f.definition ?? '', description: f.label ?? f.name };
 }

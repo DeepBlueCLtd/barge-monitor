@@ -1,51 +1,21 @@
 import { expect, Page, test } from '@playwright/test';
 import { BACKENDS } from './site';
+import { call, obs, settle, stream, streams, task, things, URN, User, V } from './sta';
 
 // The models on import (plan Phase 6; docs/v4-interfaces.md §10; SRD §6.4), in the browser, through the relay,
 // in both back ends: the JavaScript stand-in and the Python back end in Pyodide, where each model has its own
-// worker. Every request is a fetch made by the page, so it goes through the Service Worker relay.
+// worker. Every request is a SensorThings request made by the page (sta.ts), so it goes through the Service Worker relay.
 const SLOW_MS = 300_000;
-const DEMO = { owner: 'demo-owner', friend: 'demo-friend', analyst: 'demo-analyst' };
-type User = keyof typeof DEMO;
-const URN = 'urn:x-barge:';
-const SWE = 'application/swe%2Bjson';
 const DC = URN + 'process:data-cleanse';
 const SUM = URN + 'process:summaries';
 const AN = URN + 'process:analysis';
 const CORE: [string, string][] = [[DC, 'data-cleanse'], [SUM, 'summaries'], [AN, 'analysis']];
 const C = 'MISSION_C_20310421.csv';
 
-async function call(page: Page, method: string, path: string, user: User = 'owner', body?: unknown): Promise<{ status: number; text: string }> {
-  const auth = 'Basic ' + Buffer.from(`${user}:${DEMO[user]}`).toString('base64');
-  return page.evaluate(async ({ method, path, auth, body }) => {
-    const headers: Record<string, string> = { authorization: auth };
-    if (body !== undefined) headers['content-type'] = 'application/json';
-    const r = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
-    return { status: r.status, text: await r.text() };
-  }, { method, path, auth, body });
-}
-
-async function get(page: Page, path: string, user: User = 'owner') {
-  const a = await call(page, 'GET', path, user);
-  expect(a.status, path).toBe(200);
-  return JSON.parse(a.text);
-}
-
-async function systems(page: Page): Promise<Map<string, string>> {
-  const j = await get(page, 'api/systems?searchMembers=true&f=application/sml%2Bjson&limit=1000');
-  return new Map(j.items.map((s: any) => [s.uniqueId, s.id]));
-}
-
-async function datastream(page: Page, uid: string, output: string): Promise<any> {
-  const sid = (await systems(page)).get(uid);
-  if (!sid) return undefined;
-  return (await get(page, `api/systems/${sid}/datastreams?limit=1000`)).items.find((d: any) => d.outputName === output);
-}
-
 async function rows(page: Page, uid: string, output: string, user: User = 'owner'): Promise<any[]> {
-  const d = await datastream(page, uid, output);
+  const d = await stream(page, uid, output, user);
   if (!d) return [];
-  return get(page, `api/datastreams/${d.id}/observations?f=${SWE}&limit=100000`, user);
+  return obs(page, d, { order: 'made' }, user);
 }
 
 /** A model's runs log on a dataset, folded: run id -> its latest entry (FR-35b). */
@@ -61,29 +31,16 @@ async function datasetOf(page: Page, prefix: string): Promise<string> {
   return r?.dataset ?? '';
 }
 
-/** Send a command as `user`, without waiting on the held answer (AT-39); then its outcome's reports. */
+/** Create a Task as `user` (its POST answers at once, AT-39); then its status reports, oldest first. */
 async function command(page: Page, uid: string, input: string, parameters: Record<string, unknown>, user: User = 'owner'): Promise<any[]> {
-  const sid = (await systems(page)).get(uid);
-  const cs = (await get(page, `api/systems/${sid}/controlstreams`, user)).items.find((c: any) => c.inputName === input);
-  const sent = await call(page, 'POST', `api/controlstreams/${cs.id}/commands`, user, { parameters });
-  expect(sent.status).toBe(200); // the model was subscribed: the command was pushed (§9.1)
-  const id = JSON.parse(sent.text).id;
-  let items: any[] = [];
-  await expect.poll(async () => {
-    items = (await get(page, `api/commands/${id}/status`, user)).items.filter((r: any) => r.statusCode !== 'PENDING');
-    return items[items.length - 1]?.statusCode;
-  }, { timeout: SLOW_MS, intervals: [250] }).toMatch(/COMPLETED|FAILED|REJECTED/);
-  return items;
+  const t = await task(page, uid, input, parameters, user);
+  expect(t.status).toBe(201);
+  return settle(page, uid, t.id, SLOW_MS, user);
 }
 
-/** Send a command without waiting for its held answer (AT-39): the models act on it at once. */
+/** Create a Task without waiting for its outcome: the models act on it at once. */
 async function send(page: Page, uid: string, input: string, parameters: Record<string, unknown>, user: User = 'owner'): Promise<void> {
-  const sid = (await systems(page)).get(uid);
-  const cs = (await get(page, `api/systems/${sid}/controlstreams`, user)).items.find((c: any) => c.inputName === input);
-  const auth = 'Basic ' + Buffer.from(`${user}:${DEMO[user]}`).toString('base64');
-  await page.evaluate(({ path, auth, body }) => {
-    void fetch(path, { method: 'POST', headers: { authorization: auth, 'content-type': 'application/json' }, body: JSON.stringify(body) });
-  }, { path: `api/controlstreams/${cs.id}/commands`, auth, body: { parameters } });
+  expect((await task(page, uid, input, parameters, user)).status).toBe(201);
 }
 
 /** Every core model's run `n` on a dataset is complete; returns the seconds it took to get there. */
@@ -186,24 +143,24 @@ for (const backend of BACKENDS) {
       expect(last.spike_threshold).toBe(6);
       expect(await blocks(page, DC, `cleaned-stern__${a}`, id)).toEqual(await blocks(page, DC, `cleaned-stern__${a}`, `data-cleanse-${a}-1`));
       const st = await command(page, DC, 'settings', { spike_threshold: 6 }); // the outcome, as a sender reads it (D-199)
-      expect(st.map((r) => r.statusCode)).toEqual(['ACCEPTED', 'COMPLETED']);
+      expect(st.map((r) => r.code)).toEqual(['ACCEPTED', 'COMPLETED']);
       expect(st[1].message).toContain(`data-cleanse-${a}-${n + 1}`);
       await complete(page, a, n + 1, [[DC, 'data-cleanse']]);
     });
 
-    test('the friend gets 403 on restricted model outputs, and a CO₂ clustering command from the friend is rejected (AT-56, AT-57)', async () => {
+    test('restricted model outputs are absent to the friend, and a CO₂ clustering Task from the friend is rejected (AT-56, AT-57)', async () => {
       for (const [uid, out] of [[DC + ':restricted', `cleaned-co2-bow__${a}`], [SUM + ':restricted', `summary-1min-co2-stern__${a}`],
         [AN + ':restricted', `runs__${a}`]]) {
-        const d = await datastream(page, uid, out);
-        expect(d, out).toBeTruthy(); // listed, as OpenSensorHub lists it (FR-93, 4.7)
-        expect((await call(page, 'GET', `api/datastreams/${d.id}/observations?f=${SWE}`, 'friend')).status, out).toBe(403);
-        expect((await call(page, 'GET', `api/datastreams/${d.id}/observations?f=${SWE}`, 'owner')).status, out).toBe(200);
+        const d = await stream(page, uid, out);
+        expect(d, out).toBeTruthy();
+        // In the model's private Project: absent to the friend (404), read by the owner (FR-93).
+        expect((await call(page, 'GET', `${V}${d!.path}/Observations?$top=1`, 'friend')).status, out).toBe(404);
+        expect((await call(page, 'GET', `${V}${d!.path}/Observations?$top=1`, 'owner')).status, out).toBe(200);
+        expect((await things(page, 'friend')).has(uid), uid).toBe(false);
       }
       // No open model output names CO₂ (AT-56).
       for (const [uid] of CORE) {
-        const sid = (await systems(page)).get(uid);
-        const items = (await get(page, `api/systems/${sid}/datastreams?limit=1000`, 'friend')).items;
-        expect(items.filter((d: any) => /co2/.test(d.outputName))).toEqual([]);
+        expect((await streams(page, uid, 'friend')).filter((d) => /co2/.test(d.outputName))).toEqual([]);
       }
       const cat = await rows(page, URN + 'importer', 'catalogue');
       const row = cat.find((r) => r.dataset === a);
@@ -211,7 +168,8 @@ for (const backend of BACKENDS) {
         start: '2031-04-07T06:00:00Z', end: '2031-04-07T08:00:00Z', resolution: 'PT1M', aggregation: 'as-stored',
         sources: [{ system: URN + 'sensor:bow:co2', output: 'co2', fields: ['co2'] }] });
       const st = await command(page, AN, 'clustering', { algorithm: 'A', doi, clusters: 3, sensitivity: 5 }, 'friend');
-      expect(st[st.length - 1]).toMatchObject({ statusCode: 'REJECTED', message: 'a requested source is not available' });
+      // The friend sees only the open clustering capability; a Task naming CO₂ there is rejected (FR-112a).
+      expect(st[st.length - 1]).toMatchObject({ code: 'REJECTED', message: 'a requested source is not available' });
     });
 
     if (backend === 'python') {
@@ -230,10 +188,10 @@ for (const backend of BACKENDS) {
         await expect(page.getByTestId('phase-new-model-1')).toContainText('failed', { timeout: SLOW_MS });
         await expect(page.getByTestId('editor-status')).toContainText('a bug in a new model');
         // It registered first; everything else carries on: the core models stay live and the server answers.
-        expect((await systems(page)).has(URN + 'process:new-model-1')).toBe(true);
+        expect((await things(page)).has(URN + 'process:new-model-1')).toBe(true);
         for (const m of ['data-cleanse', 'summaries', 'analysis']) await expect(page.getByTestId(`phase-${m}`)).toContainText('live');
         const st = await command(page, SUM, 'settings', { tendency_hours: 3 });
-        expect(st[st.length - 1].statusCode).toBe('COMPLETED');
+        expect(st[st.length - 1].code).toBe('COMPLETED');
         await expect(page.getByTestId('phase-new-model-1')).toContainText('failed');
       });
     }

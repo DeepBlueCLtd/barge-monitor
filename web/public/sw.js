@@ -1,18 +1,18 @@
 /*
  * Seam relay (FR-02, FR-02a). No application logic: it forwards every request
- * under api/ and api-internal/ (the server's internal endpoint, §9.2, D-223) to
+ * under api/ (the SensorThings API, and api/mqtt, MQTT carried over HTTP, §9.2) to
  * the back-end worker over a MessagePort and returns what the worker answers.
  * The worker answers, on a reply port, one of:
  *   {status, headers, body}             an ordinary response
  *   {down: true}                        no answer: a network failure, as an unreachable or starting server (§9.1)
  *   {status, headers, stream: true}, then {chunk: ArrayBuffer}... and {end: true}
- *                                       a push subscription: a streaming response (§9.2)
+ *                                       an MQTT subscription: a streaming response (§9.2)
  * When the page drops a stream, the relay sends {cancel: true} on the reply port.
  * Everything else goes to the network.
  *
  * The browser's own login dialog must never appear (FR-97): the relay drops the
  * server's WWW-Authenticate header on the way back (D-226). In a developed system
- * OpenSensorHub or its web server is configured to (docs/v4-interfaces.md §14).
+ * FROST-Server or its web server is configured to (docs/v4-interfaces.md §14).
  *
  * Startup (docs/v4-interfaces.md §13.7, NFR-10a): a new relay takes over at once
  * (skipWaiting, then clients.claim). A page that loaded without a controller (a hard
@@ -21,7 +21,7 @@
  * `skip-waiting`: its own skipWaiting at install does nothing if the older relay was
  * still activating then.
  */
-const RELAY_VERSION = '4.7-server-3'; // web/src/config.ts RELAY_VERSION: change both together
+const RELAY_VERSION = '4.7-sta-1'; // web/src/config.ts RELAY_VERSION: change both together
 const TIMEOUT_MS = 120000;
 let port = null;
 let waiting = [];
@@ -54,7 +54,7 @@ async function backendPort() {
 self.addEventListener('fetch', (event) => {
   const scope = self.registration.scope;
   const url = event.request.url;
-  for (const base of ['api-internal', 'api']) {
+  for (const base of ['api']) {
     if (url.startsWith(scope + base + '/') || url === scope + base || url.startsWith(scope + base + '?')) {
       event.respondWith(forward(event.request, new URL(scope + base, scope).pathname));
       return;
